@@ -1,6 +1,17 @@
 [
   {
     "version": "Unreleased",
+    "date": "2026-12-02",
+    "commits": [
+      {
+        "hash": "0a1143d",
+        "subject": "fix(pipeline): 按数据源筛选时保留全部同类型已启用源",
+        "date": "2026-12-02"
+      }
+    ]
+  },
+  {
+    "version": "0.8.20",
     "date": "2026-11-28",
     "commits": [
       {
