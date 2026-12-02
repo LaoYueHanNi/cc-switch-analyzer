@@ -37,9 +37,10 @@ pub fn build_provider_to_db_map(sources: &[SourceEntry]) -> HashMap<String, Stri
 }
 
 /// 数据源级过滤解析：当筛选的 provider_id 恰好等于某数据源 canonical 名
-/// （如 "CCS"/"OpenCode"）时，只保留该数据源并剥离内部 provider 过滤
-/// （该源返回全量记录）；空值或未命中（历史内部 provider id，如 CCS UUID、
-/// OpenCode providerID）时保持原 provider 过滤语义。
+/// （如 "CCS"/"OpenCode"/"Cursor"）时，保留所有已启用的同类型数据源并剥离内部
+/// provider 过滤（各源返回全量记录，支持多 Cursor 账号等一型多源场景）；空值或
+/// 未命中（历史内部 provider id，如 CCS UUID、OpenCode providerID）时保持原
+/// provider 过滤语义。
 pub fn scope_to_provider_source<'a>(
     sources: &'a [SourceEntry],
     params: &FilterParams,
@@ -47,10 +48,14 @@ pub fn scope_to_provider_source<'a>(
     let Some(pid) = params.provider_id.as_deref().filter(|p| !p.is_empty()) else {
         return (sources.iter().collect(), params.clone());
     };
-    if let Some(matched) = sources.iter().find(|s| s.enabled && s.db_type.label() == pid) {
+    let matched: Vec<&'a SourceEntry> = sources
+        .iter()
+        .filter(|s| s.enabled && s.db_type.label() == pid)
+        .collect();
+    if !matched.is_empty() {
         let mut scoped = params.clone();
         scoped.provider_id = None;
-        (vec![matched], scoped)
+        (matched, scoped)
     } else {
         (sources.iter().collect(), params.clone())
     }
@@ -1060,5 +1065,23 @@ mod tests {
         let (scoped, scoped_params) = scope_to_provider_source(&sources, &params_with_provider(Some("CCS")));
         assert_eq!(scoped.len(), 2);
         assert_eq!(scoped_params.provider_id.as_deref(), Some("CCS"));
+    }
+
+    #[test]
+    fn scope_to_provider_source_keeps_all_enabled_same_type_sources() {
+        // 同一类型多个数据源（如多个 Cursor 账号）：命中时保留全部已启用实例，跳过禁用实例
+        let mut c1 = src(DbType::Cursor, true);
+        c1.id = "cursor-acc-1".to_string();
+        let mut c2 = src(DbType::Cursor, false);
+        c2.id = "cursor-acc-2".to_string();
+        let mut c3 = src(DbType::Cursor, true);
+        c3.id = "cursor-acc-3".to_string();
+        let sources = vec![src(DbType::ExternalDb, true), c1, c2, c3];
+
+        let (scoped, scoped_params) = scope_to_provider_source(&sources, &params_with_provider(Some("Cursor")));
+        let ids: Vec<&str> = scoped.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["cursor-acc-1", "cursor-acc-3"]);
+        assert!(scoped_params.provider_id.is_none());
+        assert_eq!(scoped_params.model_id.as_deref(), Some("m"));
     }
 }
