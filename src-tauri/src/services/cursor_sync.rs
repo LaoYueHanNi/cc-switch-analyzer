@@ -100,7 +100,11 @@ pub fn reset_auto_sync_backoff() {
 }
 
 const USAGE_CSV_BASE: &str = "https://cursor.com/api/dashboard/export-usage-events-csv";
+const BILLING_ITEMS_ENDPOINT: &str = "https://cursor.com/api/dashboard/v2/query-billing-items";
 const USAGE_SUMMARY_ENDPOINT: &str = "https://cursor.com/api/usage-summary";
+const BILLING_PAGE_SIZE: usize = 100;
+const BILLING_MAX_PAGES: usize = 200;
+const USAGE_CSV_HEADER: &str = "Date,Cloud Agent ID,Automation ID,Kind,Model,Max Mode,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost";
 pub const SYNC_LOOKBACK_SETTING_KEY: &str = "cursor_sync_lookback";
 
 /// Cursor CSV 同步时间范围档位。
@@ -275,6 +279,14 @@ pub struct ValidateSessionResult {
 fn build_http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(CURSOR_HTTP_TIMEOUT))
+        .max_redirects(5)
+        .build()
+        .into()
+}
+
+fn build_billing_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
         .max_redirects(5)
         .build()
         .into()
@@ -542,7 +554,355 @@ pub fn validate_cursor_session(session_token: &str) -> ValidateSessionResult {
     }
 }
 
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    out
+}
+
+fn iso_millis(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn billing_query_window(lookback: SyncLookback, now: DateTime<Utc>) -> (String, String, Option<i64>) {
+    match lookback_window_ms(lookback, now) {
+        Some((start_ms, end_ms, start_epoch)) => {
+            let start = Utc
+                .timestamp_millis_opt(start_ms)
+                .single()
+                .unwrap_or(now);
+            let end = Utc
+                .timestamp_millis_opt(end_ms.saturating_add(1))
+                .single()
+                .unwrap_or(now);
+            (iso_millis(start), iso_millis(end), Some(start_epoch))
+        }
+        None => {
+            let start = Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
+            let end = now + chrono::Duration::days(1);
+            (iso_millis(start), iso_millis(end), None)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BillingItemsResponse {
+    #[serde(default)]
+    data: Vec<BillingItem>,
+    #[serde(default)]
+    pagination: Option<BillingPagination>,
+    #[serde(default)]
+    availability: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BillingPagination {
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BillingItem {
+    event_time: String,
+    #[serde(default)]
+    product: Option<String>,
+    #[serde(default)]
+    charge_category: Option<String>,
+    #[serde(default)]
+    usage_type: Option<String>,
+    #[serde(default)]
+    usage: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    display_extras: Option<BillingDisplayExtras>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BillingDisplayExtras {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+fn normalize_meter_key(key: &str) -> String {
+    key.trim()
+        .chars()
+        .map(|c| match c {
+            ' ' | '_' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn json_i64(value: &serde_json::Value) -> i64 {
+    match value {
+        serde_json::Value::String(text) => text.trim().parse::<i64>().unwrap_or(0),
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn meter_value(usage: &serde_json::Map<String, serde_json::Value>, name: &str) -> i64 {
+    usage
+        .iter()
+        .find(|(key, _)| normalize_meter_key(key) == name)
+        .map(|(_, value)| json_i64(value))
+        .unwrap_or(0)
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn kind_and_cost(usage_type: Option<&str>) -> (&'static str, &'static str) {
+    match usage_type.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "on_demand" | "on-demand" => ("On-Demand", "On-Demand"),
+        "free" => ("Free", "Included"),
+        "credits" => ("Credits", "Included"),
+        _ => ("Included", "Included"),
+    }
+}
+
+fn billing_item_to_csv_row(item: &BillingItem) -> Option<String> {
+    if item
+        .charge_category
+        .as_deref()
+        .is_some_and(|category| !category.eq_ignore_ascii_case("usage"))
+    {
+        return None;
+    }
+    if parse_date_to_epoch_secs(&item.event_time) == 0 {
+        return None;
+    }
+    let model = item
+        .display_extras
+        .as_ref()
+        .and_then(|extras| extras.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            item.product
+                .as_deref()
+                .map(str::trim)
+                .filter(|product| !product.is_empty())
+                .map(str::to_string)
+        })?;
+    let prompt = item
+        .usage
+        .as_ref()
+        .map(|usage| meter_value(usage, "prompt-text-tokens"))
+        .unwrap_or(0);
+    let cache_read = item
+        .usage
+        .as_ref()
+        .map(|usage| meter_value(usage, "cached-prompt-text-tokens"))
+        .unwrap_or(0);
+    let cache_write = item
+        .usage
+        .as_ref()
+        .map(|usage| meter_value(usage, "cache-write-text-tokens"))
+        .unwrap_or(0);
+    let output = item
+        .usage
+        .as_ref()
+        .map(|usage| meter_value(usage, "completion-text-tokens"))
+        .unwrap_or(0);
+    if prompt == 0 && cache_read == 0 && cache_write == 0 && output == 0 {
+        return None;
+    }
+    let input_with_cache_write = prompt.saturating_add(cache_write);
+    let total = input_with_cache_write
+        .saturating_add(cache_read)
+        .saturating_add(output);
+    let (kind, cost) = kind_and_cost(item.usage_type.as_deref());
+    Some(format!(
+        "{},,,{},{},No,{},{},{},{},{},{}",
+        csv_field(&item.event_time),
+        csv_field(kind),
+        csv_field(&model),
+        input_with_cache_write,
+        prompt,
+        cache_read,
+        output,
+        total,
+        csv_field(cost)
+    ))
+}
+
+fn billing_items_to_csv(items: &[BillingItem]) -> String {
+    let mut out = String::from(USAGE_CSV_HEADER);
+    out.push('\n');
+    for item in items {
+        if let Some(row) = billing_item_to_csv_row(item) {
+            out.push_str(&row);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn cursor_status_error(code: u16, expired: &str) -> String {
+    if code == 401 || code == 403 {
+        expired.to_string()
+    } else {
+        format!("Cursor API 返回状态 {}", code)
+    }
+}
+
+fn fetch_billing_items_csv(session_token: &str) -> Result<(String, Option<i64>), String> {
+    let lookback = get_sync_lookback();
+    let (start, end, start_epoch) = billing_query_window(lookback, Utc::now());
+    let agent = build_billing_http_agent();
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        if pages > BILLING_MAX_PAGES {
+            log::warn!(
+                "[CURSOR] v2 billing items truncated at {} pages",
+                BILLING_MAX_PAGES
+            );
+            break;
+        }
+        let mut url = format!(
+            "{}?scope=user&startTime={}&endTime={}&pageSize={}",
+            BILLING_ITEMS_ENDPOINT,
+            percent_encode_query(&start),
+            percent_encode_query(&end),
+            BILLING_PAGE_SIZE
+        );
+        if let Some(current) = &cursor {
+            url.push_str("&cursor=");
+            url.push_str(&percent_encode_query(current));
+        }
+        log::info!(
+            "[CURSOR] fetch billing items page={} lookback={} token={}",
+            pages,
+            lookback.as_str(),
+            mask_token(session_token)
+        );
+        let response = agent
+            .get(&url)
+            .header(
+                "Cookie",
+                &format!("WorkosCursorSessionToken={}", session_token.trim()),
+            )
+            .header("Referer", "https://cursor.com/dashboard?tab=usage")
+            .header("Origin", "https://cursor.com")
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|err| match err {
+                ureq::Error::StatusCode(code) => {
+                    let msg = cursor_status_error(code, "Cursor Session Token 已过期，请重新登录");
+                    log::warn!("[CURSOR] billing items HTTP {}", code);
+                    msg
+                }
+                other => format!("Cursor 账单接口请求失败: {}", other),
+            })?;
+        let body = response.into_body().read_to_string().map_err(|err| {
+            format!("读取 Cursor 账单响应失败: {}", err)
+        })?;
+        let page: BillingItemsResponse = serde_json::from_str(&body).map_err(|err| {
+            format!(
+                "解析 Cursor 账单响应失败: {} body_prefix={:?}",
+                err,
+                body.chars().take(120).collect::<String>()
+            )
+        })?;
+        if page.availability.as_deref().is_some_and(|availability| {
+            !availability.eq_ignore_ascii_case("available") && page.data.is_empty()
+        }) {
+            return Err(format!(
+                "Cursor 账单接口不可用: {}",
+                page.availability.unwrap_or_default()
+            ));
+        }
+        let next = page.pagination.as_ref().and_then(|pagination| {
+            if pagination.has_more {
+                pagination
+                    .next_cursor
+                    .as_ref()
+                    .filter(|cursor| !cursor.is_empty())
+                    .cloned()
+            } else {
+                None
+            }
+        });
+        items.extend(page.data);
+        match next {
+            Some(next_cursor) if cursor.as_deref() != Some(next_cursor.as_str()) => {
+                cursor = Some(next_cursor);
+            }
+            _ => break,
+        }
+    }
+    let csv = billing_items_to_csv(&items);
+    log::info!(
+        "[CURSOR] billing items pages={} raw={} rows={}",
+        pages,
+        items.len(),
+        count_cursor_csv_rows(&csv)
+    );
+    Ok((csv, start_epoch))
+}
+
 pub fn fetch_cursor_usage_csv(session_token: &str) -> Result<(String, Option<i64>), String> {
+    match fetch_billing_items_csv(session_token) {
+        Ok((csv, start_epoch)) if count_cursor_csv_rows(&csv) > 0 => {
+            log::info!(
+                "[CURSOR] using v2 billing items rows={}",
+                count_cursor_csv_rows(&csv)
+            );
+            Ok((csv, start_epoch))
+        }
+        Ok((csv, start_epoch)) => {
+            log::warn!("[CURSOR] v2 billing items empty, trying legacy CSV");
+            match fetch_legacy_usage_csv(session_token) {
+                Ok((legacy, legacy_start)) if count_cursor_csv_rows(&legacy) > 0 => {
+                    log::info!(
+                        "[CURSOR] legacy CSV fallback rows={}",
+                        count_cursor_csv_rows(&legacy)
+                    );
+                    Ok((legacy, legacy_start))
+                }
+                Ok(_) => Ok((csv, start_epoch)),
+                Err(err) => {
+                    log::warn!("[CURSOR] legacy CSV fallback failed: {}", err);
+                    Ok((csv, start_epoch))
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                "[CURSOR] v2 billing items failed: {}; trying legacy CSV",
+                err
+            );
+            fetch_legacy_usage_csv(session_token)
+        }
+    }
+}
+
+fn fetch_legacy_usage_csv(session_token: &str) -> Result<(String, Option<i64>), String> {
     let lookback = get_sync_lookback();
     let (url, start_epoch) = build_usage_csv_url(lookback);
     let agent = build_http_agent();
@@ -939,5 +1299,72 @@ mod tests {
         finish_background_auto_sync_at(&state, t2, true);
         assert_eq!(state.lock().unwrap().failures, 0);
         assert!(state.lock().unwrap().next_retry_at.is_none());
+    }
+
+    #[test]
+    fn billing_items_map_kebab_and_spaced_meters_into_csv() {
+        let json = r#"[
+            {
+                "eventTime": "2026-12-03T02:17:26.457Z",
+                "product": "cursor",
+                "chargeCategory": "usage",
+                "usageType": "included",
+                "usage": {
+                    "cache-write-text-tokens": "12",
+                    "cached-prompt-text-tokens": "87040",
+                    "completion-text-tokens": "1040",
+                    "prompt-text-tokens": "4680"
+                },
+                "displayExtras": {"model": "grok-4.7-medium"}
+            },
+            {
+                "eventTime": "2026-12-03T02:44:45.561Z",
+                "product": "grok-build",
+                "chargeCategory": "usage",
+                "usageType": "included",
+                "usage": {
+                    "Cached prompt text tokens": "1152",
+                    "Completion text tokens": "435",
+                    "Prompt text tokens": "68515"
+                }
+            },
+            {
+                "eventTime": "2026-12-03T02:00:00.000Z",
+                "product": "cursor",
+                "chargeCategory": "adjustment",
+                "usageType": "included",
+                "usage": {"prompt-text-tokens": "10", "completion-text-tokens": "10"},
+                "displayExtras": {"model": "should-skip"}
+            }
+        ]"#;
+        let items: Vec<BillingItem> = serde_json::from_str(json).unwrap();
+        let csv = billing_items_to_csv(&items);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.csv");
+        std::fs::write(&path, &csv).unwrap();
+        let records = crate::services::cursor_csv::parse_cursor_csv_file(&path, "userZ").unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].model, "grok-4.7-medium");
+        assert_eq!(records[0].input_tokens, 4680);
+        assert_eq!(records[0].cache_creation, 12);
+        assert_eq!(records[0].cache_read, 87040);
+        assert_eq!(records[0].output_tokens, 1040);
+        assert_eq!(records[1].model, "grok-build");
+        assert_eq!(records[1].input_tokens, 68515);
+        assert_eq!(records[1].cache_creation, 0);
+        assert_eq!(records[1].cache_read, 1152);
+        assert_eq!(records[1].output_tokens, 435);
+        assert!(csv.contains("Included"));
+        assert!(!csv.contains("should-skip"));
+    }
+
+    #[test]
+    fn billing_query_encodes_cursor_and_all_window_has_no_merge_epoch() {
+        assert_eq!(percent_encode_query("a+b/c="), "a%2Bb%2Fc%3D");
+        let now = Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 0).unwrap();
+        let (start, end, epoch) = billing_query_window(SyncLookback::All, now);
+        assert!(epoch.is_none());
+        assert!(start.starts_with("2023-01-01T00:00:00"));
+        assert!(end.starts_with("2026-12-04T"));
     }
 }

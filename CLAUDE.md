@@ -143,7 +143,7 @@ Magpie 的配置目录按 `$XDG_CONFIG_HOME`（仅绝对路径生效）解析为
 
 ### Cursor 用量与计价
 
-使用 Session Token 从 API 同步 CSV，缓存 TTL 为 24 小时；支持同步窗口、多账号查询和每账号独立的本机精准归因开关。归因依据本机 Hook 日志的时间窗与模型家族，可行级改判；退出登录默认保留缓存（`cursor_logout(clear_cache=false)`）。
+使用 Session Token 同步用量：优先拉 dashboard v2 账单明细并写成 `usage.csv`，旧 CSV 导出仅在 v2 失败或没有明细时回退。缓存 TTL 为 24 小时；支持同步窗口、多账号查询和每账号独立的本机精准归因开关。归因依据本机 Hook 日志的时间窗与模型家族，可行级改判；退出登录默认保留缓存（`cursor_logout(clear_cache=false)`）。
 
 轻量模式下 Cursor 只展示已有 CSV 缓存，不新增后台 API 自动请求，也不缩短现有前台自动同步的 24 小时有效期。需要最新数据时由用户手动同步；Cursor 排除在本地数据源后台实时更新目标之外，避免增加云端请求频率。
 
