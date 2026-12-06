@@ -571,7 +571,10 @@ fn iso_millis(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn billing_query_window(lookback: SyncLookback, now: DateTime<Utc>) -> (String, String, Option<i64>) {
+fn billing_query_bounds(
+    lookback: SyncLookback,
+    now: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>, Option<i64>) {
     match lookback_window_ms(lookback, now) {
         Some((start_ms, end_ms, start_epoch)) => {
             let start = Utc
@@ -582,14 +585,54 @@ fn billing_query_window(lookback: SyncLookback, now: DateTime<Utc>) -> (String, 
                 .timestamp_millis_opt(end_ms.saturating_add(1))
                 .single()
                 .unwrap_or(now);
-            (iso_millis(start), iso_millis(end), Some(start_epoch))
+            (start, end, Some(start_epoch))
         }
         None => {
             let start = Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
             let end = now + chrono::Duration::days(1);
-            (iso_millis(start), iso_millis(end), None)
+            (start, end, None)
         }
     }
+}
+
+/// Cursor 账单接口的 endTime 是开区间，并拒绝跨度超过 31 天的查询。
+/// 每段是半开区间 [start, end)，跨度最多 30 天；交界时刻只属于下一段。
+const BILLING_MAX_SPAN_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+fn split_billing_span(start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    if end <= start {
+        return vec![(start, end)];
+    }
+    let mut windows = Vec::new();
+    let mut cursor_ms = start.timestamp_millis();
+    let end_ms = end.timestamp_millis();
+    while cursor_ms < end_ms {
+        let next_ms = cursor_ms.saturating_add(BILLING_MAX_SPAN_MS).min(end_ms);
+        if next_ms <= cursor_ms {
+            break;
+        }
+        let window_start = Utc.timestamp_millis_opt(cursor_ms).single().unwrap_or(start);
+        let window_end = if next_ms == end_ms {
+            end
+        } else {
+            Utc.timestamp_millis_opt(next_ms).single().unwrap_or(end)
+        };
+        windows.push((window_start, window_end));
+        cursor_ms = next_ms;
+    }
+    windows
+}
+
+fn billing_query_windows(
+    lookback: SyncLookback,
+    now: DateTime<Utc>,
+) -> (Vec<(String, String)>, Option<i64>) {
+    let (start, end, epoch) = billing_query_bounds(lookback, now);
+    let windows = split_billing_span(start, end)
+        .into_iter()
+        .map(|(start, end)| (iso_millis(start), iso_millis(end)))
+        .collect();
+    (windows, epoch)
 }
 
 #[derive(Debug, Deserialize)]
@@ -768,10 +811,15 @@ fn cursor_status_error(code: u16, expired: &str) -> String {
     }
 }
 
-fn fetch_billing_items_csv(session_token: &str) -> Result<(String, Option<i64>), String> {
-    let lookback = get_sync_lookback();
-    let (start, end, start_epoch) = billing_query_window(lookback, Utc::now());
-    let agent = build_billing_http_agent();
+fn fetch_billing_window(
+    agent: &ureq::Agent,
+    session_token: &str,
+    lookback: SyncLookback,
+    window_index: usize,
+    window_count: usize,
+    start: &str,
+    end: &str,
+) -> Result<Vec<BillingItem>, String> {
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     let mut pages = 0usize;
@@ -779,16 +827,18 @@ fn fetch_billing_items_csv(session_token: &str) -> Result<(String, Option<i64>),
         pages += 1;
         if pages > BILLING_MAX_PAGES {
             log::warn!(
-                "[CURSOR] v2 billing items truncated at {} pages",
-                BILLING_MAX_PAGES
+                "[CURSOR] v2 billing items truncated at {} pages window={}/{}",
+                BILLING_MAX_PAGES,
+                window_index,
+                window_count
             );
             break;
         }
         let mut url = format!(
             "{}?scope=user&startTime={}&endTime={}&pageSize={}",
             BILLING_ITEMS_ENDPOINT,
-            percent_encode_query(&start),
-            percent_encode_query(&end),
+            percent_encode_query(start),
+            percent_encode_query(end),
             BILLING_PAGE_SIZE
         );
         if let Some(current) = &cursor {
@@ -796,7 +846,9 @@ fn fetch_billing_items_csv(session_token: &str) -> Result<(String, Option<i64>),
             url.push_str(&percent_encode_query(current));
         }
         log::info!(
-            "[CURSOR] fetch billing items page={} lookback={} token={}",
+            "[CURSOR] fetch billing items window={}/{} page={} lookback={} token={}",
+            window_index,
+            window_count,
             pages,
             lookback.as_str(),
             mask_token(session_token)
@@ -856,10 +908,30 @@ fn fetch_billing_items_csv(session_token: &str) -> Result<(String, Option<i64>),
             _ => break,
         }
     }
+    Ok(items)
+}
+
+fn fetch_billing_items_csv(session_token: &str) -> Result<(String, Option<i64>), String> {
+    let lookback = get_sync_lookback();
+    let (windows, start_epoch) = billing_query_windows(lookback, Utc::now());
+    let agent = build_billing_http_agent();
+    let mut items = Vec::new();
+    let window_count = windows.len();
+    for (index, (start, end)) in windows.iter().enumerate() {
+        items.extend(fetch_billing_window(
+            &agent,
+            session_token,
+            lookback,
+            index + 1,
+            window_count,
+            start,
+            end,
+        )?);
+    }
     let csv = billing_items_to_csv(&items);
     log::info!(
-        "[CURSOR] billing items pages={} raw={} rows={}",
-        pages,
+        "[CURSOR] billing items windows={} raw={} rows={}",
+        window_count,
         items.len(),
         count_cursor_csv_rows(&csv)
     );
@@ -1362,9 +1434,24 @@ mod tests {
     fn billing_query_encodes_cursor_and_all_window_has_no_merge_epoch() {
         assert_eq!(percent_encode_query("a+b/c="), "a%2Bb%2Fc%3D");
         let now = Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 0).unwrap();
-        let (start, end, epoch) = billing_query_window(SyncLookback::All, now);
+        let (start, end, epoch) = billing_query_bounds(SyncLookback::All, now);
         assert!(epoch.is_none());
-        assert!(start.starts_with("2023-01-01T00:00:00"));
-        assert!(end.starts_with("2026-12-04T"));
+        assert_eq!(start, Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap());
+        assert!(end > now);
+        let windows = split_billing_span(start, end);
+        assert!(windows.len() > 1);
+        assert_eq!(windows[0].0, start);
+        assert_eq!(windows.last().unwrap().1, end);
+        for (index, (window_start, window_end)) in windows.iter().enumerate() {
+            let span_ms = window_end.timestamp_millis() - window_start.timestamp_millis();
+            assert!(span_ms > 0);
+            assert!(span_ms <= BILLING_MAX_SPAN_MS);
+            if index + 1 < windows.len() {
+                assert_eq!(windows[index + 1].0, *window_end);
+            }
+        }
+        let (day_start, day_end, day_epoch) = billing_query_bounds(SyncLookback::Days(30), now);
+        assert!(day_epoch.is_some());
+        assert_eq!(split_billing_span(day_start, day_end).len(), 1);
     }
 }
