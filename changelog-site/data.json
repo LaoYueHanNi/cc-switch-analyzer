@@ -1,6 +1,17 @@
 [
   {
     "version": "Unreleased",
+    "date": "2026-12-06",
+    "commits": [
+      {
+        "hash": "918cdbb",
+        "subject": "fix(cursor): 账单「全部」按不超过 30 天的半开区间分段拉取",
+        "date": "2026-12-06"
+      }
+    ]
+  },
+  {
+    "version": "0.8.22",
     "date": "2026-12-03",
     "commits": [
       {
