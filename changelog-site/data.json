@@ -1,6 +1,17 @@
 [
   {
     "version": "Unreleased",
+    "date": "2026-12-08",
+    "commits": [
+      {
+        "hash": "19fdcba",
+        "subject": "perf(scanner): 优化Antigravity目录扫描与后台轮询频率",
+        "date": "2026-12-08"
+      }
+    ]
+  },
+  {
+    "version": "0.8.23",
     "date": "2026-12-06",
     "commits": [
       {
