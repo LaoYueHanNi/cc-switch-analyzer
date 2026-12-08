@@ -537,12 +537,14 @@ fn detect_process_candidates() -> Vec<EndpointCandidate> {
     out
 }
 
+static CACHED_ENDPOINT: Mutex<Option<(u32, LsEndpoint)>> = Mutex::new(None);
+
 fn try_probe_candidates(
     agent: &ureq::Agent,
     candidates: &[EndpointCandidate],
     seen: &mut std::collections::HashSet<(&'static str, u16, String)>,
     last_err: &mut String,
-) -> Option<LsEndpoint> {
+) -> Option<(u32, LsEndpoint)> {
     let heartbeat = serde_json::json!({ "uuid": "00000000-0000-0000-0000-000000000000" });
     for c in candidates {
         if !seen.insert((c.scheme, c.port, c.csrf_token.clone())) {
@@ -562,7 +564,7 @@ fn try_probe_candidates(
                     c.pid,
                     c.source
                 );
-                return Some(endpoint);
+                return Some((c.pid, endpoint));
             }
             Err(e) => *last_err = e,
         }
@@ -573,24 +575,44 @@ fn try_probe_candidates(
 /// 找到一个可用端点。
 ///
 /// 两级发现策略:
-/// 1. 优先读取 `~/.gemini/antigravity*/daemon/*.json`(Antigravity 2.34+ 不再在命令行暴露
-///    `--csrf_token`,且直接给出了 `httpPort`/`httpsPort` 与 `csrfToken`,免去进程枚举开销);
-/// 2. 未命中时回退到旧版进程命令行 `--csrf_token` + 监听端口枚举。
+/// 1. 优先复用已缓存且 PID 仍存活的端点，避免每轮重复枚举 `daemon/*.json`;
+/// 2. 缓存未命中时读取 `~/.gemini/antigravity*/daemon/*.json`(Antigravity 2.34+ 不再在命令行
+///    暴露 `--csrf_token`,且直接给出了 `httpPort`/`httpsPort` 与 `csrfToken`,免去进程枚举开销);
+/// 3. 未命中时回退到旧版进程命令行 `--csrf_token` + 监听端口枚举。
 ///
 /// 对每个候选优先试明文 HTTP——无需放宽证书校验,最省事;都不通再试 HTTPS。
 /// 用 `Heartbeat` 作探活(payload 最小)。
 pub fn probe_endpoint() -> Result<LsEndpoint, String> {
     let agent = build_agent(PROBE_TIMEOUT);
+    let heartbeat = serde_json::json!({ "uuid": "00000000-0000-0000-0000-000000000000" });
+
+    let cached = CACHED_ENDPOINT.lock().ok().and_then(|g| g.clone());
+    if let Some((pid, ep)) = cached {
+        if (pid == 0 || is_pid_alive(pid)) && rpc_call(&agent, &ep, "Heartbeat", &heartbeat).is_ok()
+        {
+            return Ok(ep);
+        }
+        if let Ok(mut g) = CACHED_ENDPOINT.lock() {
+            *g = None;
+        }
+    }
+
     let mut seen = std::collections::HashSet::new();
     let mut last_err = String::new();
 
     let daemon_candidates = detect_daemon_candidates();
-    if let Some(ep) = try_probe_candidates(&agent, &daemon_candidates, &mut seen, &mut last_err) {
+    if let Some((pid, ep)) = try_probe_candidates(&agent, &daemon_candidates, &mut seen, &mut last_err) {
+        if let Ok(mut g) = CACHED_ENDPOINT.lock() {
+            *g = Some((pid, ep.clone()));
+        }
         return Ok(ep);
     }
 
     let process_candidates = detect_process_candidates();
-    if let Some(ep) = try_probe_candidates(&agent, &process_candidates, &mut seen, &mut last_err) {
+    if let Some((pid, ep)) = try_probe_candidates(&agent, &process_candidates, &mut seen, &mut last_err) {
+        if let Ok(mut g) = CACHED_ENDPOINT.lock() {
+            *g = Some((pid, ep.clone()));
+        }
         return Ok(ep);
     }
 
@@ -629,40 +651,64 @@ fn metadata_modified_nanos(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// 目录自身与其下(浅递归 depth 层)最新的一个 metadata。
+/// 超过 24 小时未活动且已入库的历史会话视为"冷会话"，后台轮询时跳过 5 分钟内的重复磁盘 stat。
+const COLD_SESSION_AGE_NANOS: i64 = 24 * 60 * 60 * 1_000_000_000;
+const COLD_SESSION_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
+
+static COLD_SESSION_CHECKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+fn now_epoch_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+fn should_skip_cold_session(cascade_id: &str, now: Instant) -> bool {
+    let Ok(guard) = COLD_SESSION_CHECKED.lock() else {
+        return false;
+    };
+    let Some(map) = guard.as_ref() else {
+        return false;
+    };
+    map.get(cascade_id)
+        .is_some_and(|checked_at| now.saturating_duration_since(*checked_at) < COLD_SESSION_RECHECK_INTERVAL)
+}
+
+fn mark_cold_session_checked(cascade_id: &str, mtime_nanos: i64, cutoff_nanos: i64, now: Instant) {
+    let Ok(mut guard) = COLD_SESSION_CHECKED.lock() else {
+        return;
+    };
+    let map = guard.get_or_insert_with(HashMap::new);
+    if mtime_nanos > 0 && mtime_nanos < cutoff_nanos {
+        map.insert(cascade_id.to_string(), now);
+    } else {
+        map.remove(cascade_id);
+    }
+}
+
+/// 定向检查会话目录自身及已知转录日志路径的最新 metadata。
 ///
 /// 只看目录 mtime 不够——Windows 下仅直接子项增删才更新目录 mtime,而
 /// Antigravity 每轮对话是往 `.system_generated/logs/transcript.jsonl` 追加内容。
-fn newest_metadata_in(dir: &Path, depth: u32) -> Option<std::fs::Metadata> {
-    let mut best = std::fs::metadata(dir).ok();
-    if depth == 0 {
-        return best;
-    }
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let candidate = if path.is_dir() {
-                newest_metadata_in(&path, depth - 1)
-            } else {
-                entry.metadata().ok()
-            };
-            if let Some(candidate) = candidate {
-                let better = best
-                    .as_ref()
-                    .map(|b| metadata_modified_nanos(&candidate) > metadata_modified_nanos(b))
-                    .unwrap_or(true);
-                if better {
-                    best = Some(candidate);
-                }
-            }
-        }
-    }
-    best
+/// 通过定向探测代替全子树递归，可避开 `.system_generated/steps/`、`tasks/`、`scratch/` 等数千个无关目录。
+fn brain_session_newest_metadata(session_dir: &Path) -> Option<std::fs::Metadata> {
+    let logs_dir = session_dir.join(".system_generated").join("logs");
+    let candidates = [
+        session_dir.to_path_buf(),
+        logs_dir.join("transcript.jsonl"),
+        logs_dir.join("transcript_full.jsonl"),
+        logs_dir,
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|p| std::fs::metadata(&p).ok())
+        .max_by_key(metadata_modified_nanos)
 }
 
 /// 会话目录的"最后活动时间"
-fn session_mtime_nanos(dir: &Path, depth: u32) -> i64 {
-    newest_metadata_in(dir, depth)
+fn session_mtime_nanos(dir: &Path) -> i64 {
+    brain_session_newest_metadata(dir)
         .map(|m| metadata_modified_nanos(&m))
         .unwrap_or(0)
 }
@@ -706,7 +752,9 @@ fn is_valid_cascade_id(name: &str) -> bool {
 /// 枚举会话候选:`brain/<cascadeId>/` 目录名 与 `conversations/<cascadeId>.pb` 文件名。
 ///
 /// 同一 cascadeId 可能同时出现在多个根下(如 2.0 与备份),按 mtime 取最新的一份。
-fn scan_session_candidates() -> Vec<SessionCandidate> {
+/// 当 `use_cold_cache` 为 true 时，近期已巡检过的冷会话直接跳过磁盘 `stat`。
+fn scan_session_candidates(use_cold_cache: bool) -> Vec<SessionCandidate> {
+    let now = Instant::now();
     let mut map: HashMap<String, SessionCandidate> = HashMap::new();
     let mut consider = |cascade_id: String, sync_path: PathBuf, mtime_nanos: i64| {
         if cascade_id.is_empty() {
@@ -729,44 +777,48 @@ fn scan_session_candidates() -> Vec<SessionCandidate> {
 
     for root in antigravity_data_roots() {
         let brain = root.join("brain");
-        if brain.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&brain) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if !is_valid_cascade_id(name) {
-                        continue;
-                    }
-                    let mtime = session_mtime_nanos(&path, 3);
-                    consider(name.to_string(), path.clone(), mtime);
+        if let Ok(entries) = std::fs::read_dir(&brain) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
                 }
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !is_valid_cascade_id(name) {
+                    continue;
+                }
+                if use_cold_cache && should_skip_cold_session(name, now) {
+                    continue;
+                }
+                let path = entry.path();
+                let mtime = session_mtime_nanos(&path);
+                consider(name.to_string(), path, mtime);
             }
         }
 
         let conversations = root.join("conversations");
-        if conversations.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&conversations) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_file()
-                        || path.extension().and_then(|e| e.to_str()) != Some("pb")
-                    {
-                        continue;
-                    }
-                    let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    let mtime = entry
-                        .metadata()
-                        .map(|m| metadata_modified_nanos(&m))
-                        .unwrap_or(0);
-                    consider(stem.to_string(), path.clone(), mtime);
+        if let Ok(entries) = std::fs::read_dir(&conversations) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
                 }
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("pb") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if use_cold_cache && should_skip_cold_session(stem, now) {
+                    continue;
+                }
+                let mtime = entry
+                    .metadata()
+                    .map(|m| metadata_modified_nanos(&m))
+                    .unwrap_or(0);
+                consider(stem.to_string(), path, mtime);
             }
         }
     }
@@ -789,12 +841,59 @@ pub fn primary_data_root() -> Option<PathBuf> {
     antigravity_data_roots().into_iter().next()
 }
 
-/// 全部 Antigravity 数据根下最新的文件 metadata,供 refresh_database 的 Phase1 快检使用
+/// 全部 Antigravity 数据根下最新的会话文件 metadata,供 refresh_database 的 Phase1 快检使用。
+///
+/// 仅检查 `brain/<uuid>` 定向路径与 `conversations/*.pb`，避免全盘递归 `steps/` 等无关目录树。
 pub fn latest_session_file_mtime() -> Option<std::fs::Metadata> {
-    antigravity_data_roots()
-        .into_iter()
-        .filter_map(|root| newest_metadata_in(&root, 4))
-        .max_by_key(metadata_modified_nanos)
+    let mut best: Option<std::fs::Metadata> = None;
+    let mut consider = |meta: std::fs::Metadata| {
+        let nanos = metadata_modified_nanos(&meta);
+        if best
+            .as_ref()
+            .map(|b| nanos > metadata_modified_nanos(b))
+            .unwrap_or(true)
+        {
+            best = Some(meta);
+        }
+    };
+
+    for root in antigravity_data_roots() {
+        let brain = root.join("brain");
+        if let Ok(entries) = std::fs::read_dir(&brain) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !is_valid_cascade_id(name) {
+                    continue;
+                }
+                if let Some(meta) = brain_session_newest_metadata(&entry.path()) {
+                    consider(meta);
+                }
+            }
+        }
+
+        let conversations = root.join("conversations");
+        if let Ok(entries) = std::fs::read_dir(&conversations) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("pb") {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    consider(meta);
+                }
+            }
+        }
+    }
+    best
 }
 
 // ========== RPC 响应解析 ==========
@@ -1327,7 +1426,7 @@ pub fn scan_antigravity_with_backoff(app_db: &AppDbService) -> Result<DshScanRes
     if !backoff_allows_try() {
         return Ok(empty_result(app_db));
     }
-    let result = scan_antigravity(app_db);
+    let result = scan_antigravity_inner(app_db, true);
     match &result {
         Ok(_) => backoff_reset(),
         Err(e) if is_endpoint_unavailable(e) => backoff_record_failure(),
@@ -1337,8 +1436,17 @@ pub fn scan_antigravity_with_backoff(app_db: &AppDbService) -> Result<DshScanRes
 }
 
 pub fn scan_antigravity(app_db: &AppDbService) -> Result<DshScanResult, String> {
-    let candidates = scan_session_candidates();
+    scan_antigravity_inner(app_db, false)
+}
+
+fn scan_antigravity_inner(
+    app_db: &AppDbService,
+    use_cold_cache: bool,
+) -> Result<DshScanResult, String> {
+    let candidates = scan_session_candidates(use_cold_cache);
     let total_candidates = candidates.len();
+    let now = Instant::now();
+    let cutoff_nanos = now_epoch_nanos().saturating_sub(COLD_SESSION_AGE_NANOS);
     let mut pending: Vec<SessionCandidate> = candidates
         .into_iter()
         .filter_map(|mut c| {
@@ -1347,6 +1455,7 @@ pub fn scan_antigravity(app_db: &AppDbService) -> Result<DshScanResult, String> 
             {
                 Some((last_modified, last_row_count)) => {
                     if last_modified >= c.mtime_nanos {
+                        mark_cold_session_checked(&c.cascade_id, c.mtime_nanos, cutoff_nanos, now);
                         return None;
                     }
                     c.prev_row_count = last_row_count;
@@ -2103,6 +2212,49 @@ mod tests {
                 .map(String::as_str),
             Some("gemini-4-pro-preview")
         );
+    }
+
+    #[test]
+    fn brain_session_newest_metadata_tracks_transcript_and_ignores_steps_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("460aa64e-335e-4c60-a4cc-119a1987072f");
+        let logs = session.join(".system_generated").join("logs");
+        let steps = session.join(".system_generated").join("steps").join("step-1");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&steps).unwrap();
+
+        let transcript = logs.join("transcript.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let before = session_mtime_nanos(&session);
+        assert!(before > 0);
+
+        // 在 steps/ 下写入新文件（等待少量时间确保文件系统时间戳可区分）
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(steps.join("step.json"), "{}").unwrap();
+        let after_step = session_mtime_nanos(&session);
+        assert_eq!(after_step, before, "steps 子目录变更不应再触发扫描");
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&transcript, "{}\n{}\n").unwrap();
+        let after_transcript = session_mtime_nanos(&session);
+        assert!(after_transcript > before, "transcript.jsonl 追加写入应更新 mtime");
+    }
+
+    #[test]
+    fn cold_session_cache_skips_only_stale_sessions() {
+        let now = Instant::now();
+        let cutoff = 1_000_000_000_000i64;
+
+        mark_cold_session_checked("cold-id-test", cutoff - 10, cutoff, now);
+        assert!(should_skip_cold_session("cold-id-test", now + Duration::from_secs(10)));
+        assert!(!should_skip_cold_session(
+            "cold-id-test",
+            now + COLD_SESSION_RECHECK_INTERVAL + Duration::from_secs(1)
+        ));
+
+        // 活跃会话应从冷缓存中移除
+        mark_cold_session_checked("cold-id-test", cutoff + 10, cutoff, now);
+        assert!(!should_skip_cold_session("cold-id-test", now + Duration::from_secs(10)));
     }
 
     #[test]

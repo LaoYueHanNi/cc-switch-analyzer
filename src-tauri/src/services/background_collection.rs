@@ -7,7 +7,7 @@ use tauri::Manager;
 use crate::services::{app_db::AppDbService, data_source::DbType};
 use crate::AppState;
 
-pub const COLLECTION_INTERVAL: Duration = Duration::from_secs(5);
+pub const COLLECTION_INTERVAL: Duration = Duration::from_secs(15);
 
 pub struct BackgroundCollector {
     stop_tx: Mutex<mpsc::Sender<()>>,
