@@ -277,10 +277,10 @@ fn on_main<T: Send + 'static>(app: &AppHandle, f: impl FnOnce(&AppHandle) -> Res
 }
 
 pub fn enter_headless_mode(app: &AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        // macOS 双进程模式：后台服务常驻独立 --daemon 进程，进入后台直接保存几何并退出 GUI，
-        // 由 OS 100% 回收 WKWebView / AppKit 内存。
+        // macOS / Windows 双进程模式：后台服务常驻独立 --daemon 进程，进入后台直接保存几何并退出 GUI，
+        // 由 OS 100% 回收 WebView / 图形框架内存。
         save_geometry(app);
         crate::services::daemon_ipc::notify_gui_alive(false, None);
         if let Some(flags) = app.try_state::<crate::ExitFlags>() {
@@ -291,10 +291,11 @@ pub fn enter_headless_mode(app: &AppHandle) -> Result<(), String> {
         app.exit(0);
         return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     on_main(app, enter_on_main)
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn enter_on_main(app: &AppHandle) -> Result<(), String> {
     if PHASE.load(Ordering::Acquire) == ENTERING { REOPEN_PENDING.store(false, Ordering::Release); return Ok(()); }
     if PHASE.load(Ordering::Acquire) != VISIBLE { return Ok(()); }
@@ -374,15 +375,19 @@ fn sync_tray_label(app: &AppHandle) {
             crate::services::menubar_macos::set_background_state(in_background);
         });
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if let Some(item) = app.try_state::<BackgroundMenuItem>() {
             let _ = item.0.set_text(if is_headless_mode() { "返回界面" } else { "进入后台模式" });
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub struct BackgroundMenuItem(pub tauri::menu::MenuItem<tauri::Wry>);
 
 /// 统一的窗口唤起入口：托盘点击 / 托盘菜单 / 菜单栏 / 重复启动 / 点 Dock 图标
@@ -400,6 +405,15 @@ pub fn show_or_rebuild_window(app: &AppHandle) {
 /// 进入后台时顺带把 `destroy_on_close` 置为 true，否则关掉重建的窗口会立刻
 /// 又被销毁，用户会以为"退不出后台模式"。
 pub fn toggle_headless(app: &AppHandle) -> Result<bool, String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if let Some(h) = app.try_state::<HeadlessState>() {
+            h.set_destroy_on_close(app, true)?;
+        }
+        enter_headless_mode(app)?;
+        return Ok(true);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     on_main(app, |app| {
         if PHASE.load(Ordering::Acquire) == ENTERING {
             return Ok(REOPEN_PENDING.fetch_xor(true, Ordering::AcqRel));

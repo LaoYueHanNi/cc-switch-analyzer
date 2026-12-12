@@ -30,7 +30,7 @@ Status: implemented
    - Daemon 绑定 `127.0.0.1:0` 随机空闲端口，原子写入 `0600` 权限的 `~/.cc-switch-analyzer/daemon.json`（含 `pid/port/token/version`），通过行分隔 JSON（NDJSON）接收 `Ping`、`GetStatus`、`SetMenubar`、`ReloadConfig`、`SetGuiAlive`、`Shutdown` 控制指令；
    - GUI 侧修改数据源、CCS 过滤、DSH/Magpie 目录或定价规则后，异步发 `ReloadConfig` 通知 Daemon 即时重载 `SharedState`。
 
-Windows / Linux 暂维持现有单进程模式（WebView2 本身已是独立子进程），同时共享已解耦的 `BackgroundCollector`、`MenubarHandle` 与 SQLite `busy_timeout`；Windows 后续适配见 [Windows 适配提案](../proposed/2026-12-12-windows-daemon-process-split.md)。
+Linux 暂维持现有单进程模式，同时共享已解耦的 `BackgroundCollector`、`MenubarHandle` 与 SQLite `busy_timeout`；Windows 适配已落地，见 [Windows 适配（单二进制双进程后台常驻）](./2026-12-12-windows-daemon-process-split.md)。
 
 ## Alternatives considered
 

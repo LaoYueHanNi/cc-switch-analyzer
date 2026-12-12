@@ -21,16 +21,55 @@ pub fn get_http_service_status(
     state: State<crate::AppState>,
     tm_server: State<Mutex<TrafficMonitorServerHandle>>,
 ) -> TmServiceStatus {
-    let app_db = state.app_db.lock().unwrap();
-    let enabled = app_db.get_setting("tm_service_enabled").as_deref() == Some("1");
-    drop(app_db);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = &tm_server;
+        if let Ok(crate::services::daemon_ipc::DaemonResponse::Status {
+            http_running,
+            http_enabled,
+            http_port,
+            ..
+        }) = crate::services::daemon_ipc::send_command(
+            crate::services::daemon_ipc::DaemonCommand::GetStatus,
+        ) {
+            return TmServiceStatus {
+                supported: true,
+                enabled: http_enabled,
+                running: http_running,
+                port: if http_running {
+                    http_port
+                } else {
+                    crate::utils::TM_API_PORT
+                },
+            };
+        }
+        let app_db = state.app_db.lock().unwrap();
+        let enabled = app_db.get_setting("tm_service_enabled").as_deref() == Some("1");
+        return TmServiceStatus {
+            supported: true,
+            enabled,
+            running: false,
+            port: crate::utils::TM_API_PORT,
+        };
+    }
 
-    let server = tm_server.lock().unwrap();
-    TmServiceStatus {
-        supported: true,
-        enabled,
-        running: server.is_running(),
-        port: if server.is_running() { server.port() } else { crate::utils::TM_API_PORT },
+    #[cfg(not(target_os = "windows"))]
+    {
+        let app_db = state.app_db.lock().unwrap();
+        let enabled = app_db.get_setting("tm_service_enabled").as_deref() == Some("1");
+        drop(app_db);
+
+        let server = tm_server.lock().unwrap();
+        TmServiceStatus {
+            supported: true,
+            enabled,
+            running: server.is_running(),
+            port: if server.is_running() {
+                server.port()
+            } else {
+                crate::utils::TM_API_PORT
+            },
+        }
     }
 }
 
@@ -41,25 +80,59 @@ pub fn toggle_http_service(
     state: State<crate::AppState>,
     tm_server: State<Mutex<TrafficMonitorServerHandle>>,
 ) -> Result<TmServiceStatus, String> {
-    // 持久化设置
+    #[cfg(target_os = "windows")]
     {
-        let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
-        app_db.set_setting("tm_service_enabled", if enabled { "1" } else { "0" })?;
+        let _ = (&state, &tm_server);
+        crate::services::daemon_ipc::ensure_daemon_running()?;
+        match crate::services::daemon_ipc::send_command(
+            crate::services::daemon_ipc::DaemonCommand::SetHttpService { enabled },
+        )? {
+            crate::services::daemon_ipc::DaemonResponse::Status {
+                http_running,
+                http_enabled,
+                http_port,
+                ..
+            } => Ok(TmServiceStatus {
+                supported: true,
+                enabled: http_enabled,
+                running: http_running,
+                port: if http_running {
+                    http_port
+                } else {
+                    crate::utils::TM_API_PORT
+                },
+            }),
+            crate::services::daemon_ipc::DaemonResponse::Error { message } => Err(message),
+            _ => Err("Daemon 返回了意外的响应类型".to_string()),
+        }
     }
 
-    let mut server = tm_server.lock().map_err(|e| e.to_string())?;
-    if enabled {
-        server.start(state.shared.clone())?;
-    } else {
-        server.stop();
-    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 持久化设置
+        {
+            let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
+            app_db.set_setting("tm_service_enabled", if enabled { "1" } else { "0" })?;
+        }
 
-    Ok(TmServiceStatus {
-        supported: true,
-        enabled,
-        running: server.is_running(),
-        port: if server.is_running() { server.port() } else { crate::utils::TM_API_PORT },
-    })
+        let mut server = tm_server.lock().map_err(|e| e.to_string())?;
+        if enabled {
+            server.start(state.shared.clone())?;
+        } else {
+            server.stop();
+        }
+
+        Ok(TmServiceStatus {
+            supported: true,
+            enabled,
+            running: server.is_running(),
+            port: if server.is_running() {
+                server.port()
+            } else {
+                crate::utils::TM_API_PORT
+            },
+        })
+    }
 }
 
 /// 下载 TrafficMonitor 插件 DLL 到用户 Downloads 文件夹（仅 Windows）

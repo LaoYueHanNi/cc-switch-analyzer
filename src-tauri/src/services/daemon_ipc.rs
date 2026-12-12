@@ -1,8 +1,8 @@
 //! 轻量跨进程通信（Daemon ↔ GUI）与单实例锁。
 //!
 //! 协议：本机 `127.0.0.1:0` 随机空闲端口 + NDJSON（一行请求、一行响应）+ 32 字节随机 token。
-//! 元数据原子写入 `~/.cc-switch-analyzer/daemon.json`（权限 0600）。
-//! 零额外依赖，仅使用 `std::net` + `serde_json`。
+//! 元数据原子写入 `~/.cc-switch-analyzer/daemon.json`（Unix 权限 0600）。
+//! 零重型额外依赖，仅使用 `std::net` + `serde_json` 与平台原生互斥/进程 API。
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,7 @@ pub enum DaemonCommand {
     Ping,
     GetStatus,
     SetMenubar { enabled: bool },
+    SetHttpService { enabled: bool },
     ReloadConfig,
     SetGuiAlive { alive: bool, pid: Option<u32> },
     Shutdown,
@@ -32,8 +33,17 @@ pub enum DaemonResponse {
         version: String,
     },
     Status {
+        #[serde(default)]
         menubar_running: bool,
+        #[serde(default)]
         menubar_enabled: bool,
+        #[serde(default)]
+        http_running: bool,
+        #[serde(default)]
+        http_enabled: bool,
+        #[serde(default)]
+        http_port: u16,
+        #[serde(default)]
         collection_errors: Vec<String>,
     },
     Error {
@@ -52,26 +62,16 @@ pub struct DaemonMeta {
 /// 进程版本号（用于检测旧版 Daemon 残留并自动重启）
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod imp {
     use super::*;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
 
     fn app_dir() -> Result<PathBuf, String> {
         let home = dirs::home_dir().ok_or_else(|| "无法获取 HOME 目录".to_string())?;
@@ -80,45 +80,189 @@ mod imp {
         Ok(dir)
     }
 
-    pub fn lock_file_path() -> Result<PathBuf, String> {
-        Ok(app_dir()?.join("daemon.lock"))
-    }
-
     pub fn meta_file_path() -> Result<PathBuf, String> {
         Ok(app_dir()?.join("daemon.json"))
     }
 
-    /// Daemon 单实例文件锁：持有 File 期间保持独占锁，进程退出/崩溃时 OS 自动释放。
-    pub struct DaemonLock {
-        _file: File,
+    // ==================== 平台单实例锁与进程控制 ====================
+
+    #[cfg(target_os = "macos")]
+    mod platform {
+        use super::app_dir;
+        use std::fs::{File, OpenOptions};
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        use std::path::PathBuf;
+
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+
+        pub fn lock_file_path() -> Result<PathBuf, String> {
+            Ok(app_dir()?.join("daemon.lock"))
+        }
+
+        /// Daemon 单实例文件锁：持有 File 期间保持独占锁，进程退出/崩溃时 OS 自动释放。
+        pub struct DaemonLock {
+            _file: File,
+        }
+
+        impl DaemonLock {
+            /// 尝试非阻塞获取单实例锁。返回 `Ok(None)` 表示已有 Daemon 正在运行。
+            pub fn try_acquire() -> Result<Option<Self>, String> {
+                let path = lock_file_path()?;
+                let file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .map_err(|e| format!("打开 daemon 锁文件失败: {e}"))?;
+                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+                if rc != 0 {
+                    return Ok(None);
+                }
+                Ok(Some(Self { _file: file }))
+            }
+        }
+
+        pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
+            if let Ok(mut f) = File::open("/dev/urandom") {
+                return f.read_exact(buf).is_ok();
+            }
+            false
+        }
+
+        pub fn is_pid_alive(pid: u32) -> bool {
+            if pid == 0 {
+                return false;
+            }
+            // kill(pid, 0) 返回 0 表示进程存在且有信号权限
+            unsafe { kill(pid as i32, 0) == 0 }
+        }
+
+        pub fn terminate_pid(pid: u32) {
+            if pid > 0 {
+                // SIGTERM = 15
+                unsafe {
+                    kill(pid as i32, 15);
+                }
+            }
+        }
+
+        pub fn configure_hidden_command(_cmd: &mut std::process::Command) {}
     }
 
-    impl DaemonLock {
-        /// 尝试非阻塞获取单实例锁。返回 `Ok(None)` 表示已有 Daemon 正在运行。
-        pub fn try_acquire() -> Result<Option<Self>, String> {
-            let path = lock_file_path()?;
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|e| format!("打开 daemon 锁文件失败: {e}"))?;
-            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-            if rc != 0 {
-                return Ok(None);
+    #[cfg(target_os = "windows")]
+    mod platform {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexW, GetExitCodeProcess, OpenProcess, TerminateProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        };
+
+        /// Windows 子进程不创建控制台窗口，避免闪烁黑框
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        /// Daemon 单实例命名内核互斥体：持有 HANDLE 期间独占，进程退出/崩溃时内核自动释放。
+        pub struct DaemonLock {
+            handle: HANDLE,
+        }
+
+        impl DaemonLock {
+            /// 尝试获取命名互斥体。返回 `Ok(None)` 表示已有 Daemon 正在运行。
+            pub fn try_acquire() -> Result<Option<Self>, String> {
+                let name: Vec<u16> = "Local\\CCSwitchAnalyzerDaemon\0".encode_utf16().collect();
+                let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+                if handle.is_null() {
+                    let err = unsafe { GetLastError() };
+                    return Err(format!("创建 daemon 互斥体失败 (win32 error={err})"));
+                }
+                let last_err = unsafe { GetLastError() };
+                if last_err == ERROR_ALREADY_EXISTS {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(Self { handle }))
             }
-            Ok(Some(Self { _file: file }))
+        }
+
+        impl Drop for DaemonLock {
+            fn drop(&mut self) {
+                if !self.handle.is_null() {
+                    unsafe {
+                        CloseHandle(self.handle);
+                    }
+                    self.handle = std::ptr::null_mut();
+                }
+            }
+        }
+
+        pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            status == 0
+        }
+
+        pub fn is_pid_alive(pid: u32) -> bool {
+            if pid == 0 {
+                return false;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+            unsafe {
+                CloseHandle(handle);
+            }
+            ok != 0 && exit_code == STILL_ACTIVE as u32
+        }
+
+        pub fn terminate_pid(pid: u32) {
+            if pid == 0 {
+                return;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if !handle.is_null() {
+                unsafe {
+                    TerminateProcess(handle, 0);
+                    CloseHandle(handle);
+                }
+            }
+        }
+
+        pub fn configure_hidden_command(cmd: &mut std::process::Command) {
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
     }
 
-    /// 从 `/dev/urandom` 生成 32 字节 hex token（零外部依赖）
+    pub use platform::{configure_hidden_command, is_pid_alive, terminate_pid, DaemonLock};
+
+    /// 生成 32 字节随机 hex token（macOS 用 `/dev/urandom`，Windows 用 `BCryptGenRandom`）
     pub fn generate_token() -> String {
-        use std::io::Read;
         let mut buf = [0u8; 32];
-        if let Ok(mut f) = File::open("/dev/urandom") {
-            let _ = f.read_exact(&mut buf);
-        } else {
+        if !platform::fill_random_bytes(&mut buf) {
             // 极端兜底：时间戳 + PID
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -137,18 +281,37 @@ mod imp {
         let tmp = path.with_extension("json.tmp");
         let payload =
             serde_json::to_string(meta).map_err(|e| format!("序列化 daemon.json 失败: {e}"))?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut f = opts
             .open(&tmp)
             .map_err(|e| format!("写入临时 daemon.json 失败: {e}"))?;
         f.write_all(payload.as_bytes())
             .map_err(|e| format!("写入 daemon.json 失败: {e}"))?;
         drop(f);
-        fs::rename(&tmp, &path).map_err(|e| format!("替换 daemon.json 失败: {e}"))?;
-        Ok(())
+
+        // Windows 下极偶尔会与并发读取冲突，重试两次后兜底覆盖
+        let mut last_err = None;
+        for _ in 0..3 {
+            match fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        Err(format!(
+            "替换 daemon.json 失败: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ))
     }
 
     pub fn remove_meta_if_owned(my_pid: u32) {
@@ -166,23 +329,6 @@ mod imp {
         let content =
             fs::read_to_string(&path).map_err(|e| format!("读取 daemon.json 失败: {e}"))?;
         serde_json::from_str(&content).map_err(|e| format!("解析 daemon.json 失败: {e}"))
-    }
-
-    pub fn is_pid_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        // kill(pid, 0) 返回 0 表示进程存在且有信号权限
-        unsafe { kill(pid as i32, 0) == 0 }
-    }
-
-    pub fn terminate_pid(pid: u32) {
-        if pid > 0 {
-            // SIGTERM = 15
-            unsafe {
-                kill(pid as i32, 15);
-            }
-        }
     }
 
     pub struct IpcServerHandle {
@@ -335,7 +481,10 @@ mod imp {
                 }
                 if is_pid_alive(pid) {
                     terminate_pid(pid);
-                    std::thread::sleep(Duration::from_millis(150));
+                    let kill_deadline = Instant::now() + Duration::from_millis(500);
+                    while Instant::now() < kill_deadline && is_pid_alive(pid) {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
                 }
             }
         }
@@ -362,12 +511,13 @@ mod imp {
     fn spawn_daemon_process() -> Result<(), String> {
         let exe = std::env::current_exe()
             .map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?;
-        std::process::Command::new(&exe)
-            .arg("--daemon")
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--daemon")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        configure_hidden_command(&mut cmd);
+        cmd.spawn()
             .map_err(|e| format!("拉起后台 Daemon 失败: {e}"))?;
         log::info!("[DaemonIPC] 已拉起后台 Daemon: {}", exe.display());
         Ok(())
@@ -384,45 +534,53 @@ mod imp {
         });
     }
 
-    /// 同步通知 Daemon GUI 存活态与 PID（用于同步菜单栏“后台模式”文案和彻底退出）
+    /// 同步通知 Daemon GUI 存活态与 PID（用于同步托盘/菜单栏“后台模式”文案和彻底退出）
     pub fn notify_gui_alive(alive: bool, pid: Option<u32>) {
         let _ = send_command(DaemonCommand::SetGuiAlive { alive, pid });
     }
 
-    /// 同步请求 Daemon 优雅退出并等待（用于 Cmd+Q 彻底退出或自动更新前）
+    /// 同步请求 Daemon 优雅退出并等待（用于彻底退出或自动更新前释放 EXE 文件锁）
     pub fn request_shutdown() {
         let Ok(meta) = read_meta() else { return };
         let pid = meta.pid;
         let _ = send_command_to(&meta, DaemonCommand::Shutdown);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && is_pid_alive(pid) {
             std::thread::sleep(Duration::from_millis(40));
+        }
+        if is_pid_alive(pid) {
+            log::warn!("[DaemonIPC] Daemon (pid={pid}) 优雅退出超时，强制终止以释放进程锁");
+            terminate_pid(pid);
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < kill_deadline && is_pid_alive(pid) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
         }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use imp::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[allow(dead_code)]
 pub fn ensure_daemon_running() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[allow(dead_code)]
 pub fn notify_reload_async() {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[allow(dead_code)]
 pub fn notify_gui_alive(_alive: bool, _pid: Option<u32>) {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[allow(dead_code)]
 pub fn request_shutdown() {}
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod tests {
     use super::*;
     use std::net::TcpListener;
@@ -432,15 +590,24 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let token = generate_token();
+        assert_eq!(token.len(), 64);
         let expected = token.clone();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (stream, _) = listener.accept().unwrap();
                 imp::handle_client(stream, &expected, &|cmd| match cmd {
                     DaemonCommand::Ping => DaemonResponse::Pong {
                         pid: 42,
                         version: CURRENT_VERSION.to_string(),
+                    },
+                    DaemonCommand::SetHttpService { enabled } => DaemonResponse::Status {
+                        menubar_running: false,
+                        menubar_enabled: false,
+                        http_running: enabled,
+                        http_enabled: enabled,
+                        http_port: if enabled { 19810 } else { 0 },
+                        collection_errors: vec![],
                     },
                     _ => DaemonResponse::Ok,
                 });
@@ -463,7 +630,22 @@ mod tests {
             }
         );
 
-        // 2. 错误 token 返回 unauthorized
+        // 2. SetHttpService 返回包含 http 状态的 Status
+        let resp =
+            send_command_to(&valid_meta, DaemonCommand::SetHttpService { enabled: true }).unwrap();
+        assert_eq!(
+            resp,
+            DaemonResponse::Status {
+                menubar_running: false,
+                menubar_enabled: false,
+                http_running: true,
+                http_enabled: true,
+                http_port: 19810,
+                collection_errors: vec![],
+            }
+        );
+
+        // 3. 错误 token 返回 unauthorized
         let bad_meta = DaemonMeta {
             token: "wrong-token".to_string(),
             ..valid_meta
@@ -472,5 +654,11 @@ mod tests {
         assert!(matches!(resp, DaemonResponse::Error { message } if message == "unauthorized"));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn current_process_pid_is_alive() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
     }
 }

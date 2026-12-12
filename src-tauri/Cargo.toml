@@ -48,6 +48,18 @@ objc2-foundation = { version = "0.3", features = [
     "NSString", "NSValue",
 ] }
 
+# Windows 独立 Daemon 托盘与 Win32 API，版本与 tauri 依赖树内一致，不引入重复编译
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = "0.23"
+muda = "0.19"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 tempfile = "3"
 
