@@ -1,6 +1,27 @@
 [
   {
     "version": "Unreleased",
+    "date": "2026-12-12",
+    "commits": [
+      {
+        "hash": "65c09f2",
+        "subject": "fix(updater): 修复 macOS 更新清单缺失并补齐安装后自动重启",
+        "date": "2026-12-12"
+      },
+      {
+        "hash": "6d5c80f",
+        "subject": "feat(daemon): Windows 适配单二进制双进程后台常驻",
+        "date": "2026-12-12"
+      },
+      {
+        "hash": "7ed9ae5",
+        "subject": "feat(daemon): macOS 单二进制双进程后台常驻与轻量 IPC",
+        "date": "2026-12-12"
+      }
+    ]
+  },
+  {
+    "version": "0.8.24",
     "date": "2026-12-08",
     "commits": [
       {
