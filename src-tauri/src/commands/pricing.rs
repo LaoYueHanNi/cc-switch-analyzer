@@ -76,6 +76,12 @@ pub fn get_pricing_overrides(state: State<AppState>) -> Result<Vec<PricingOverri
     app_db.get_all_overrides()
 }
 
+fn refresh_and_notify(pricing: &mut PricingEngine, app_db: &AppDbService) -> Result<(), String> {
+    pricing.refresh(app_db)?;
+    crate::services::daemon_ipc::notify_reload_async();
+    Ok(())
+}
+
 fn apply_set_pricing_override(
     app_db: &AppDbService,
     pricing: &mut PricingEngine,
@@ -87,7 +93,7 @@ fn apply_set_pricing_override(
 ) -> Result<(), String> {
     let model_id = pricing.model_id_for_write(model_id)?;
     app_db.save_override(&model_id, input, output, cache_read, cache_creation)?;
-    pricing.refresh(app_db)
+    refresh_and_notify(pricing, app_db)
 }
 
 #[tauri::command]
@@ -111,7 +117,7 @@ pub fn set_pricing_override(
     if let Some(slots) = daily_slots {
         let model_id = pricing.model_id_for_write(&model_id)?;
         app_db.save_override_with_slots(&model_id, input, output, cache_read, cache_creation, &slots)?;
-        pricing.refresh(&app_db)
+        refresh_and_notify(&mut pricing, &app_db)
     } else {
         apply_set_pricing_override(&app_db, &mut pricing, &model_id, input, output, cache_read, cache_creation)
     }
@@ -124,7 +130,7 @@ fn apply_remove_pricing_override(
 ) -> Result<(), String> {
     let model_id = pricing.model_id_for_write(model_id)?;
     app_db.delete_override(&model_id)?;
-    pricing.refresh(app_db)
+    refresh_and_notify(pricing, app_db)
 }
 
 #[tauri::command]
@@ -159,7 +165,7 @@ pub fn add_time_pricing_rule(
     let id = app_db.add_time_override_with_slots(
         &pricing.model_id_for_write(&model_id)?, start_time, end_time, input, output, cache_read, cache_creation, &label, &slots,
     )?;
-    pricing.refresh(&app_db)?;
+    refresh_and_notify(&mut pricing, &app_db)?;
     Ok(id)
 }
 
@@ -181,7 +187,7 @@ pub fn update_time_pricing_rule(
     app_db.update_time_override_with_slots(
         id, start_time, end_time, input, output, cache_read, cache_creation, &label, daily_slots.as_deref(),
     )?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -192,7 +198,7 @@ pub fn delete_time_pricing_rule(
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
     app_db.delete_time_override(id)?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -210,7 +216,7 @@ pub fn save_override_context_tier(
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
     let slots = daily_slots.unwrap_or_default();
     app_db.save_override_tier_with_slots(&pricing.model_id_for_write(&model_id)?, threshold, input, output, cache_read, cache_creation, &slots)?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -222,7 +228,7 @@ pub fn delete_override_context_tier(
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
     app_db.delete_override_tier(&pricing.model_id_for_write(&model_id)?, threshold)?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -244,7 +250,7 @@ pub fn save_time_rule_context_tier(
     let id = app_db.add_time_override_tier_with_slots(
         &pricing.model_id_for_write(&model_id)?, start_time, end_time, threshold, input, output, cache_read, cache_creation, &slots,
     )?;
-    pricing.refresh(&app_db)?;
+    refresh_and_notify(&mut pricing, &app_db)?;
     Ok(id)
 }
 
@@ -263,7 +269,7 @@ pub fn update_time_rule_context_tier(
     app_db.update_time_override_tier_with_slots(
         id, input, output, cache_read, cache_creation, daily_slots.as_deref(),
     )?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -274,14 +280,14 @@ pub fn delete_time_rule_context_tier(
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
     app_db.delete_time_override(id)?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
 pub fn refresh_pricing(state: State<AppState>) -> Result<(), String> {
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -289,7 +295,7 @@ pub fn fetch_cloud_pricing(state: State<AppState>) -> Result<(), String> {
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
     pricing.fetch_and_cache_cloud_pricing(&app_db)?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -297,7 +303,7 @@ pub fn add_user_alias(model_id: String, alias: String, state: State<AppState>) -
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
     app_db.add_user_alias(&pricing.model_id_for_write(&model_id)?, &alias)?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[tauri::command]
@@ -305,7 +311,7 @@ pub fn remove_user_alias(model_id: String, alias: String, state: State<AppState>
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     let mut pricing = state.pricing_engine.write().map_err(|e| e.to_string())?;
     app_db.remove_user_alias(&pricing.model_id_for_write(&model_id)?, &alias)?;
-    pricing.refresh(&app_db)
+    refresh_and_notify(&mut pricing, &app_db)
 }
 
 #[cfg(test)]

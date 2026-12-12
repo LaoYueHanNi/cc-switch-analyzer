@@ -15,9 +15,8 @@ use crate::SharedState;
 /// 菜单栏刷新间隔（秒）。查询复用独立只读连接，SQL 源限定当日范围。
 const MENUBAR_REFRESH_SECS: u64 = 5;
 
-/// 菜单栏显示服务的管理句柄
+/// 菜单栏显示服务的管理句柄（零 Tauri 依赖，可同时用于 Daemon 与 GUI）
 pub struct MenubarHandle {
-    app: tauri::AppHandle,
     shutdown: Option<Arc<AtomicBool>>,
     running: bool,
     generation: Arc<AtomicU64>,
@@ -26,9 +25,8 @@ pub struct MenubarHandle {
 }
 
 impl MenubarHandle {
-    pub fn new(app: tauri::AppHandle) -> Self {
+    pub fn new() -> Self {
         Self {
-            app,
             shutdown: None,
             running: false,
             generation: Arc::new(AtomicU64::new(0)),
@@ -45,14 +43,13 @@ impl MenubarHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = shutdown.clone();
         let thread_source_cache = self.source_cache.clone();
-        let thread_app = self.app.clone();
         let generation = self.generation.clone();
         let expected = generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         std::thread::Builder::new()
             .name("menubar-refresh".into())
             .spawn(move || {
-                run_loop(thread_app, shared, thread_shutdown, thread_source_cache, generation, expected);
+                run_loop(shared, thread_shutdown, thread_source_cache, generation, expected);
             })
             .map_err(|e| format!("启动菜单栏刷新线程失败: {}", e))?;
 
@@ -71,7 +68,7 @@ impl MenubarHandle {
             shutdown.store(true, Ordering::SeqCst);
         }
         let expected = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        apply_title(&self.app, String::new(), String::new(), self.generation.clone(), expected, None);
+        apply_title(String::new(), String::new(), self.generation.clone(), expected, None);
         self.running = false;
         log::info!("[Menubar] 菜单栏显示已停止");
     }
@@ -82,11 +79,11 @@ impl MenubarHandle {
 }
 
 fn run_loop(
-    app: tauri::AppHandle,
     shared: Arc<SharedState>,
     shutdown: Arc<AtomicBool>,
     source_cache: Arc<Mutex<TodaySourceCache>>,
-    generation: Arc<AtomicU64>, expected: u64,
+    generation: Arc<AtomicU64>,
+    expected: u64,
 ) {
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -102,7 +99,7 @@ fn run_loop(
             Err(_) => ("—".to_string(), String::new()),
         };
         if shutdown.load(Ordering::SeqCst) { return; }
-        apply_title(&app, tokens, cost, generation.clone(), expected, Some(shutdown.clone()));
+        apply_title(tokens, cost, generation.clone(), expected, Some(shutdown.clone()));
 
         // 分段睡眠以便及时响应停止请求
         for _ in 0..(MENUBAR_REFRESH_SECS * 2) {
@@ -115,10 +112,42 @@ fn run_loop(
     log::info!("[Menubar] 刷新线程已退出");
 }
 
+/// 将闭包投递到 macOS 主线程队列（libSystem GCD，零额外依赖）
+#[cfg(target_os = "macos")]
+pub(crate) fn dispatch_main(f: impl FnOnce() + Send + 'static) {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DispatchQueue {
+        _private: [u8; 0],
+    }
+    extern "C" {
+        static _dispatch_main_q: DispatchQueue;
+        fn dispatch_async_f(
+            queue: *const DispatchQueue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+    extern "C" fn run_boxed_closure(ctx: *mut c_void) {
+        let f: Box<Box<dyn FnOnce() + Send>> = unsafe { Box::from_raw(ctx.cast()) };
+        f();
+    }
+
+    let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
+    unsafe {
+        dispatch_async_f(
+            &_dispatch_main_q as *const DispatchQueue,
+            Box::into_raw(boxed).cast(),
+            run_boxed_closure,
+        );
+    }
+}
+
 /// 主线程更新菜单栏文字（AppKit 要求；空 token 表示清空）
 #[cfg(target_os = "macos")]
-fn apply_title(app: &tauri::AppHandle, tokens: String, cost: String, generation: Arc<AtomicU64>, expected: u64, shutdown: Option<Arc<AtomicBool>>) {
-    let _ = app.run_on_main_thread(move || {
+fn apply_title(tokens: String, cost: String, generation: Arc<AtomicU64>, expected: u64, shutdown: Option<Arc<AtomicBool>>) {
+    dispatch_main(move || {
         if generation.load(Ordering::SeqCst) != expected || shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) { return; }
         if let Some(mtm) = objc2::MainThreadMarker::new() {
             crate::services::menubar_macos::set_text(mtm, tokens, cost);
@@ -127,7 +156,7 @@ fn apply_title(app: &tauri::AppHandle, tokens: String, cost: String, generation:
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply_title(_app: &tauri::AppHandle, _tokens: String, _cost: String, _generation: Arc<AtomicU64>, _expected: u64, _shutdown: Option<Arc<AtomicBool>>) {}
+fn apply_title(_tokens: String, _cost: String, _generation: Arc<AtomicU64>, _expected: u64, _shutdown: Option<Arc<AtomicBool>>) {}
 
 /// Token 数量缩写：<1k 原样；>=1k 用 k；>=1M 用 M。
 /// 固定两位小数，使上下两行的数字位数稳定、可右对齐（见 `menubar_macos`）

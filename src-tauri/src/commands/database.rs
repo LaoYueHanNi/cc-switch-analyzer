@@ -76,6 +76,7 @@ pub fn set_ccs_session_filter(
     for s in sources.iter_mut() {
         s.source.set_ccs_filter_apps(filter_apps.as_deref());
     }
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(CcsSessionFilter { enabled, apps })
 }
 
@@ -618,6 +619,7 @@ pub fn load_database(file_path: String, db_type: Option<String>, state: State<Ap
     let sources = state.data_sources.read().map_err(|e| e.to_string())?;
     let info: Vec<SourceInfo> = sources.iter().map(|s| s.to_info()).collect();
     save_paths(&state, &info);
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(info)
 }
 
@@ -670,6 +672,7 @@ pub fn add_database(file_path: String, db_type: Option<String>, state: State<App
     let sources = state.data_sources.read().map_err(|e| e.to_string())?;
     let info: Vec<SourceInfo> = sources.iter().map(|s| s.to_info()).collect();
     save_paths(&state, &info);
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(info)
 }
 
@@ -689,6 +692,7 @@ pub fn remove_database(source_id: String, state: State<AppState>) -> Result<Vec<
     let sources = state.data_sources.read().map_err(|e| e.to_string())?;
     let info: Vec<SourceInfo> = sources.iter().map(|s| s.to_info()).collect();
     save_paths(&state, &info);
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(info)
 }
 
@@ -1281,6 +1285,7 @@ pub fn toggle_database(source_id: String, state: State<AppState>) -> Result<Vec<
 
     let sources = state.data_sources.read().map_err(|e| e.to_string())?;
     save_disabled_paths(&state, &sources);
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(sources.iter().map(|s| s.to_info()).collect())
 }
 
@@ -1525,6 +1530,7 @@ pub fn set_dsh_plugin_mode(use_plugin: bool, state: State<AppState>) -> Result<D
     let app_db = state.app_db.lock().map_err(|e| e.to_string())?;
     crate::services::dsh_scanner::set_dsh_use_plugin(&app_db, use_plugin)?;
     log::info!("[DB] DSH 数据来源切换: {}", if use_plugin { "插件数据" } else { "会话扫描" });
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(collect_dsh_settings(&app_db))
 }
 
@@ -1553,6 +1559,7 @@ pub fn set_dsh_plugin_data_dir(
         }
     };
     app_db.set_setting(crate::services::dsh_scanner::SETTING_DSH_PLUGIN_DATA_DIR, &normalized)?;
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(collect_dsh_settings(&app_db))
 }
 
@@ -1606,6 +1613,7 @@ pub fn set_magpie_data_dir(
         None => String::new(),
     };
     crate::services::magpie_scanner::set_magpie_data_dir(&app_db, &normalized)?;
+    crate::services::daemon_ipc::notify_reload_async();
     Ok(crate::services::magpie_scanner::collect_magpie_settings(&app_db))
 }
 

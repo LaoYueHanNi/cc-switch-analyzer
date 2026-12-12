@@ -1,6 +1,6 @@
 //! Rust owns local collection, including while every WebView is destroyed.
 //! Cursor API synchronization deliberately remains in foreground/manual commands.
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
@@ -14,6 +14,7 @@ pub struct BackgroundCollector {
 }
 
 impl BackgroundCollector {
+    #[allow(dead_code)]
     pub fn start(app: tauri::AppHandle) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -21,6 +22,25 @@ impl BackgroundCollector {
             .spawn(move || {
                 run_loop(rx, COLLECTION_INTERVAL, || {
                     collect_local_sources(&app.state::<AppState>())
+                });
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            stop_tx: Mutex::new(tx),
+        })
+    }
+
+    /// 脱离 Tauri AppHandle 启动后台采集（供独立 Daemon 进程使用）。
+    #[allow(dead_code)]
+    pub fn start_with_state(state: Arc<AppState>) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("local-usage-collector".into())
+            .spawn(move || {
+                run_loop(rx, COLLECTION_INTERVAL, || {
+                    let res = collect_local_sources(&state);
+                    release_unused_heap();
+                    res
                 });
             })
             .map_err(|e| e.to_string())?;
@@ -117,6 +137,20 @@ fn scan_source(db: &AppDbService, db_type: &DbType) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// 通知 macOS 分配器归还扫描结束后空闲的物理页，降低纯后台常驻内存
+#[cfg(target_os = "macos")]
+fn release_unused_heap() {
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_unused_heap() {}
 
 #[cfg(test)]
 mod tests {

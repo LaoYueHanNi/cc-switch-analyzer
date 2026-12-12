@@ -225,7 +225,7 @@ pub fn track_normal_geometry(app: &AppHandle) {
     }
 }
 
-fn save_geometry(app: &AppHandle) {
+pub(crate) fn save_geometry(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MAIN_LABEL) else { return };
     let maximized = window.is_maximized().unwrap_or(false);
     if !maximized { track_normal_geometry(app); }
@@ -238,7 +238,7 @@ fn save_geometry(app: &AppHandle) {
     }
 }
 
-fn restore_geometry(app: &AppHandle) {
+pub(crate) fn restore_geometry(app: &AppHandle) {
     let Some(raw) = read_setting(app, SETTING_GEOMETRY) else {
         return;
     };
@@ -277,6 +277,21 @@ fn on_main<T: Send + 'static>(app: &AppHandle, f: impl FnOnce(&AppHandle) -> Res
 }
 
 pub fn enter_headless_mode(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 双进程模式：后台服务常驻独立 --daemon 进程，进入后台直接保存几何并退出 GUI，
+        // 由 OS 100% 回收 WKWebView / AppKit 内存。
+        save_geometry(app);
+        crate::services::daemon_ipc::notify_gui_alive(false, None);
+        if let Some(flags) = app.try_state::<crate::ExitFlags>() {
+            flags.should_exit.store(true, Ordering::SeqCst);
+            flags.keep_daemon.store(true, Ordering::SeqCst);
+        }
+        log::info!("[Headless] 进入后台模式：退出 GUI 进程，保留后台 Daemon 常驻");
+        app.exit(0);
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
     on_main(app, enter_on_main)
 }
 

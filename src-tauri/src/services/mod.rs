@@ -10,6 +10,8 @@ pub mod cursor_hook_backup;
 pub mod cursor_hook_merge;
 pub mod cursor_local_hook;
 pub mod cursor_sync;
+pub mod daemon;
+pub mod daemon_ipc;
 pub mod dsh_db;
 pub mod dsh_plugin_scanner;
 pub mod dsh_scanner;

@@ -30,6 +30,8 @@ impl AppDbService {
             .map_err(|e| format!("打开应用数据库失败: {}", e))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| format!("设置 WAL 模式失败: {}", e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| format!("设置 busy_timeout 失败: {}", e))?;
         let mut svc = Self { db: conn };
         svc.init_schema()?;
         svc.db.execute_batch("CREATE INDEX IF NOT EXISTS idx_srl_source_created ON session_request_logs(source, created_at);").map_err(|e| e.to_string())?;

@@ -437,6 +437,8 @@ export const platformAdapter: PlatformAdapter = {
     const update = await check(opts)
     if (!update) throw new Error('没有可用的更新')
     console.log('[updater] downloading version', update.version)
+    // 安装覆盖前优雅关闭后台 Daemon，防止旧版 Daemon 驻留内存
+    await invoke('shutdown_daemon').catch(() => {})
     let downloaded = 0
     await update.downloadAndInstall((event) => {
       switch (event.event) {

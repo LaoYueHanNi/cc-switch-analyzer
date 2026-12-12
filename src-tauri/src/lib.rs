@@ -14,28 +14,6 @@ use services::pricing_engine::PricingEngine;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
-/// 原生菜单里的"启用菜单栏显示"开关：切换运行状态并持久化（主线程调用，
-/// 返回新状态供菜单项同步勾选）
-#[cfg(target_os = "macos")]
-fn toggle_menubar_display(app: &tauri::AppHandle) -> bool {
-    let app_state = app.state::<AppState>();
-    let handle = app.state::<Mutex<services::menubar::MenubarHandle>>();
-    let mut h = handle.lock().unwrap();
-    let enable = !h.is_running();
-    {
-        let app_db = app_state.app_db.lock().unwrap();
-        let _ = app_db.set_setting("menubar_display_enabled", if enable { "1" } else { "0" });
-    }
-    if enable {
-        if let Err(e) = h.start(app_state.shared.clone()) {
-            log::error!("菜单栏显示启动失败: {}", e);
-        }
-    } else {
-        h.stop();
-    }
-    h.is_running()
-}
-
 /// 触发更新检查：窗口不在（后台模式）时置待处理标志，等窗口唤起后由前端
 /// `consume_pending_update` 拉取——`emit` 在 webview 缺席时无人接收。
 fn request_check_update(app: &tauri::AppHandle) {
@@ -49,10 +27,8 @@ fn request_check_update(app: &tauri::AppHandle) {
 }
 
 /// 菜单栏/托盘里的「后台模式」：**立即**切换（进入则销毁窗口 / 退出则重建），
-/// 返回切换后是否处于后台模式。
-///
-/// 用 `try_state` 而非 `state`：菜单回调跑在主线程，panic 无法 unwind 会直接
-/// abort 整个进程（取的类型一旦与 `setup` 里 `manage` 的不一致就是这个下场）。
+/// 返回切换后是否处于后台模式（仅非 macOS 单进程托盘使用；macOS 由独立 Daemon 接管）。
+#[cfg(not(target_os = "macos"))]
 fn toggle_background_mode(app: &tauri::AppHandle) -> bool {
     if app.try_state::<services::headless::HeadlessState>().is_none() {
         log::error!("后台模式状态未注册，无法切换");
@@ -65,6 +41,26 @@ fn toggle_background_mode(app: &tauri::AppHandle) -> bool {
             services::headless::is_headless_mode()
         }
     }
+}
+
+/// 进程退出标志：区分「Cmd+Q 彻底退出（连同 Daemon）」与「关窗进入后台模式（保留 Daemon）」
+pub struct ExitFlags {
+    pub should_exit: AtomicBool,
+    pub keep_daemon: AtomicBool,
+}
+
+impl Default for ExitFlags {
+    fn default() -> Self {
+        Self {
+            should_exit: AtomicBool::new(false),
+            keep_daemon: AtomicBool::new(false),
+        }
+    }
+}
+
+/// 独立后台守护进程入口（由 `main.rs` 识别 `--daemon` 参数后直接进入，跳过 Tauri / WebView）
+pub fn run_daemon() -> Result<(), String> {
+    services::daemon::run()
 }
 
 // 跨线程共享的状态（Tauri 命令 + HTTP 服务共用）
@@ -150,15 +146,18 @@ pub fn run() {
         collection_gate: Mutex::new(None),
     };
 
-    // macOS Cmd+Q 先触发 ExitRequested 再触发 CloseRequested
-    // 用此标记区分"系统退出"和"用户点关闭按钮"
-    let should_exit = Arc::new(AtomicBool::new(false));
-    let should_exit_window = should_exit.clone();
-
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .manage(ExitFlags::default())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == "--enter-background") {
+                let _ = services::headless::enter_headless_mode(app);
+                return;
+            }
             // 第二个实例启动时，激活已有窗口（后台模式下窗口已销毁 → 重建）
             services::headless::show_or_rebuild_window(app);
+            if args.iter().any(|a| a == "--check-update") {
+                request_check_update(app);
+            }
         }))
         // 窗口关闭拦截挂在 Builder 上而非具体窗口实例上：后台模式会销毁
         // 窗口，绑定实例的拦截器在重建后的新窗口上会失效
@@ -167,12 +166,16 @@ pub fn run() {
                 services::headless::track_normal_geometry(window.app_handle());
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if should_exit_window.load(Ordering::SeqCst) {
-                    // Cmd+Q / 系统关机等，允许关闭
+                let app = window.app_handle();
+                let exiting = app
+                    .try_state::<ExitFlags>()
+                    .map(|f| f.should_exit.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                if exiting {
+                    // Cmd+Q / 系统关机 / 主动退出进入后台，允许关闭
                     return;
                 }
                 api.prevent_close();
-                let app = window.app_handle();
                 let destroy = app
                     .try_state::<services::headless::HeadlessState>()
                     .map(|h| h.destroy_on_close())
@@ -198,19 +201,23 @@ pub fn run() {
 
             // Restore cached prices and read-only sources before any WebView IPC or status service.
             commands::database::ensure_sources_initialized(&app.state::<AppState>())?;
+
+            // 非 macOS 由当前进程运行后台采集；macOS 由独立 --daemon 进程独占采集与原生菜单栏
+            #[cfg(not(target_os = "macos"))]
             app.manage(services::background_collection::BackgroundCollector::start(app.handle().clone())?);
 
             // 后台模式状态：先于任何回调注册（菜单回调会读它）
             app.manage(services::headless::HeadlessState::load(app.handle()));
+            services::headless::restore_geometry(app.handle());
             services::headless::track_normal_geometry(app.handle());
 
-            // 系统托盘（Windows / Linux；macOS 使用原生 NSStatusItem，见下方分支）
+            if std::env::args().any(|a| a == "--check-update") {
+                services::headless::set_pending_update();
+            }
+
+            // 系统托盘（Windows / Linux；macOS 使用独立 --daemon 进程的原生 NSStatusItem）
             #[cfg(not(target_os = "macos"))]
             {
-                // 「后台模式」是动作项，点击后要把标题改成反向文案，因此单独
-                // 持有 MenuItem 引用：托盘菜单不是 app-wide menu，拿不到
-                // `AppHandle::menu()`，而 `MenuItemKind` 也没有 `set_text`，
-                // 必须持有具体 MenuItem 才能改标题。
                 let background_item =
                     tauri::menu::MenuItem::with_id(app, "background-mode", "进入后台模式", true, None::<&str>)?;
                 let background_item_menu = background_item.clone();
@@ -256,61 +263,23 @@ pub fn run() {
                     .build(app)?;
             }
 
-            // macOS 原生菜单栏（NSStatusItem：图标 + 两行小字 + 原生菜单）
+            // 菜单栏状态句柄占位（macOS 由独立 Daemon 接管，GUI 侧不启动轮询）
+            app.manage(Mutex::new(services::menubar::MenubarHandle::new()));
+
+            // macOS：后台异步拉起/校验独立 Daemon 进程并上报 GUI 存活态（不阻塞首屏渲染）
             #[cfg(target_os = "macos")]
             {
-                use services::menubar_macos::{self, MenuCallbacks};
-                let app_handle = app.handle().clone();
-                let show_handle = app_handle.clone();
-                let toggle_handle = app_handle.clone();
-                let background_handle = app_handle.clone();
-                let update_handle = app_handle.clone();
-                let quit_handle = app_handle.clone();
-                let callbacks = MenuCallbacks {
-                    show_window: Box::new(move || {
-                        services::headless::show_or_rebuild_window(&show_handle);
-                    }),
-                    toggle_enabled: Box::new(move || toggle_menubar_display(&toggle_handle)),
-                    toggle_background: Box::new(move || toggle_background_mode(&background_handle)),
-                    check_update: Box::new(move || {
-                        request_check_update(&update_handle);
-                    }),
-                    quit: Box::new(move || quit_handle.exit(0)),
-                };
-                menubar_macos::init(
-                    objc2::MainThreadMarker::new().expect("菜单栏初始化必须在主线程"),
-                    callbacks,
-                )?;
-            }
-
-            // 菜单栏显示服务 + 按持久化设置恢复（仅 macOS 生效）
-            app.manage(Mutex::new(services::menubar::MenubarHandle::new(
-                app.handle().clone(),
-            )));
-
-            #[cfg(target_os = "macos")]
-            {
-                let app_state = app.state::<AppState>();
-                let app_db = app_state.app_db.lock().unwrap();
-                let enabled = app_db.get_setting("menubar_display_enabled").as_deref() == Some("1");
-                drop(app_db);
-                if enabled {
-                    let handle = app.state::<Mutex<services::menubar::MenubarHandle>>();
-                    let mut h = handle.lock().unwrap();
-                    if let Err(e) = h.start(app_state.shared.clone()) {
-                        log::error!("恢复菜单栏显示失败: {}", e);
-                    }
-                    let _ = app.run_on_main_thread(|| {
-                        services::menubar_macos::set_toggle_state(true);
-                    });
-                }
-
-                // 「后台模式」动作项按当前实际状态初始化（AppKit 要求主线程）
-                let _ = app.run_on_main_thread(|| {
-                    services::menubar_macos::set_background_state(
-                        services::headless::is_headless_mode(),
-                    );
-                });
+                let gui_pid = std::process::id();
+                std::thread::Builder::new()
+                    .name("daemon-bootstrap".into())
+                    .spawn(move || {
+                        if let Err(e) = services::daemon_ipc::ensure_daemon_running() {
+                            log::error!("[Daemon] 启动或连接后台守护进程失败: {e}");
+                        } else {
+                            services::daemon_ipc::notify_gui_alive(true, Some(gui_pid));
+                        }
+                    })
+                    .ok();
             }
 
             // 恢复 HTTP 服务状态（如果上次启用，仅 Windows）
@@ -453,6 +422,7 @@ pub fn run() {
             commands::headless::set_background_mode,
             commands::headless::toggle_headless_mode,
             commands::headless::consume_pending_update,
+            commands::headless::shutdown_daemon,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -466,20 +436,38 @@ pub fn run() {
                 services::headless::window_destroyed(app_handle);
             }
             RunEvent::Exit => {
-                if let Some(h) = app_handle.try_state::<services::background_collection::BackgroundCollector>() { h.stop(); }
+                #[cfg(not(target_os = "macos"))]
+                if let Some(h) = app_handle.try_state::<services::background_collection::BackgroundCollector>() {
+                    h.stop();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let keep_daemon = app_handle
+                        .try_state::<ExitFlags>()
+                        .map(|f| f.keep_daemon.load(Ordering::SeqCst))
+                        .unwrap_or(false);
+                    if !keep_daemon {
+                        // Cmd+Q / 系统级彻底退出：连同后台 Daemon 一并关闭
+                        services::daemon_ipc::request_shutdown();
+                    }
+                }
             }
             RunEvent::ExitRequested { api, code, .. } => {
                 // Tauri v2 在「所有窗口被销毁」时会自动退出进程（官方 issue
-                // #13511 至今 open）。后台模式下窗口正是被我们主动销毁的，
-                // 此时必须阻止退出，否则托盘/菜单栏会随之消失。
-                // code 为 None 即代表这个「被动」来源；code 为 Some(_) 是用户
-                // 主动 app.exit(0)（托盘菜单"退出" / Cmd+Q），照常退出。
+                // #13511 至今 open）。非 macOS 后台模式下窗口是被我们主动销毁的，
+                // 此时必须阻止退出；macOS 双进程模式下后台由独立 Daemon 承担，
+                // GUI 退出即释放全部内存。
+                #[cfg(not(target_os = "macos"))]
                 if code.is_none() && services::headless::is_headless_mode() {
                     log::info!("[Headless] 无存活窗口的退出请求，阻止退出并保持后台常驻");
                     api.prevent_exit();
                     return;
                 }
-                should_exit.store(true, Ordering::SeqCst);
+                #[cfg(target_os = "macos")]
+                let _ = (&api, &code);
+                if let Some(flags) = app_handle.try_state::<ExitFlags>() {
+                    flags.should_exit.store(true, Ordering::SeqCst);
+                }
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => {

@@ -43,3 +43,9 @@ pub fn toggle_headless_mode(app: tauri::AppHandle) -> Result<bool, String> {
 pub fn consume_pending_update() -> bool {
     headless::take_pending_update()
 }
+
+/// 优雅停止后台 Daemon 进程（用于自动更新安装前，避免旧版 Daemon 残留）
+#[tauri::command]
+pub fn shutdown_daemon() {
+    crate::services::daemon_ipc::request_shutdown();
+}
