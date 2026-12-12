@@ -416,6 +416,7 @@ pub fn run() {
             commands::headless::toggle_headless_mode,
             commands::headless::consume_pending_update,
             commands::headless::shutdown_daemon,
+            commands::headless::restart_after_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

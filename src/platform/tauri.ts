@@ -455,5 +455,6 @@ export const platformAdapter: PlatformAdapter = {
       }
     })
     console.log('[updater] install complete')
+    await invoke('restart_after_update')
   }
 }

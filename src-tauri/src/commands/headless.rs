@@ -49,3 +49,17 @@ pub fn consume_pending_update() -> bool {
 pub fn shutdown_daemon() {
     crate::services::daemon_ipc::request_shutdown();
 }
+
+/// 更新安装完成后自动重启应用（Windows 由 MSI 安装器接管，此处仅非 Windows 平台生效）
+#[tauri::command]
+pub fn restart_after_update(app: tauri::AppHandle) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        log::info!("[Updater] 安装完成，请求重启应用");
+        app.request_restart();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+    }
+}
