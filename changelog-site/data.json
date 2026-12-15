@@ -1,6 +1,17 @@
 [
   {
     "version": "Unreleased",
+    "date": "2026-12-15",
+    "commits": [
+      {
+        "hash": "f1a0db2",
+        "subject": "fix(antigravity): 兼容 conversations/*.db 与 .db-wal 会话发现",
+        "date": "2026-12-15"
+      }
+    ]
+  },
+  {
+    "version": "0.8.25",
     "date": "2026-12-12",
     "commits": [
       {
