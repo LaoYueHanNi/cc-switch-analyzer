@@ -749,7 +749,25 @@ fn is_valid_cascade_id(name: &str) -> bool {
     true
 }
 
-/// 枚举会话候选:`brain/<cascadeId>/` 目录名 与 `conversations/<cascadeId>.pb` 文件名。
+/// 从 `conversations/` 目录下的文件路径识别会话 ID 与稳定的同步路径键。
+///
+/// 兼容旧版 `<uuid>.pb` 与新版（Antigravity 2.40+）SQLite 会话 `<uuid>.db` / `<uuid>.db-wal`：
+/// `.db-wal` 在对话进行中会先于 `.db` 主文件更新 mtime，将其 `sync_path` 归并到对应的 `.db`
+/// 主文件，避免 WAL 创建/checkpoint 删除时产生重复同步游标。
+fn parse_conversation_file(path: &Path) -> Option<(&str, PathBuf)> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    let stem = path.file_stem().and_then(|n| n.to_str())?;
+    if !is_valid_cascade_id(stem) {
+        return None;
+    }
+    match ext {
+        "pb" | "db" => Some((stem, path.to_path_buf())),
+        "db-wal" => Some((stem, path.with_extension("db"))),
+        _ => None,
+    }
+}
+
+/// 枚举会话候选:`brain/<cascadeId>/` 目录名 与 `conversations/<cascadeId>.{pb,db,db-wal}` 文件。
 ///
 /// 同一 cascadeId 可能同时出现在多个根下(如 2.0 与备份),按 mtime 取最新的一份。
 /// 当 `use_cold_cache` 为 true 时，近期已巡检过的冷会话直接跳过磁盘 `stat`。
@@ -805,10 +823,7 @@ fn scan_session_candidates(use_cold_cache: bool) -> Vec<SessionCandidate> {
                     continue;
                 }
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("pb") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
+                let Some((stem, sync_path)) = parse_conversation_file(&path) else {
                     continue;
                 };
                 if use_cold_cache && should_skip_cold_session(stem, now) {
@@ -818,7 +833,7 @@ fn scan_session_candidates(use_cold_cache: bool) -> Vec<SessionCandidate> {
                     .metadata()
                     .map(|m| metadata_modified_nanos(&m))
                     .unwrap_or(0);
-                consider(stem.to_string(), path, mtime);
+                consider(stem.to_string(), sync_path, mtime);
             }
         }
     }
@@ -843,7 +858,7 @@ pub fn primary_data_root() -> Option<PathBuf> {
 
 /// 全部 Antigravity 数据根下最新的会话文件 metadata,供 refresh_database 的 Phase1 快检使用。
 ///
-/// 仅检查 `brain/<uuid>` 定向路径与 `conversations/*.pb`，避免全盘递归 `steps/` 等无关目录树。
+/// 仅检查 `brain/<uuid>` 定向路径与 `conversations/<uuid>.{pb,db,db-wal}`，避免全盘递归 `steps/` 等无关目录树。
 pub fn latest_session_file_mtime() -> Option<std::fs::Metadata> {
     let mut best: Option<std::fs::Metadata> = None;
     let mut consider = |meta: std::fs::Metadata| {
@@ -884,7 +899,7 @@ pub fn latest_session_file_mtime() -> Option<std::fs::Metadata> {
                     continue;
                 }
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("pb") {
+                if parse_conversation_file(&path).is_none() {
                     continue;
                 }
                 if let Ok(meta) = entry.metadata() {
@@ -2255,6 +2270,27 @@ mod tests {
         // 活跃会话应从冷缓存中移除
         mark_cold_session_checked("cold-id-test", cutoff + 10, cutoff, now);
         assert!(!should_skip_cold_session("cold-id-test", now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn parse_conversation_file_accepts_pb_db_and_wal_and_rejects_others() {
+        let dir = Path::new("/tmp/conversations");
+        let uuid = "18ecdfbc-5b31-4bb9-9967-6eb6d3677b7c";
+
+        assert_eq!(
+            parse_conversation_file(&dir.join(format!("{uuid}.pb"))),
+            Some((uuid, dir.join(format!("{uuid}.pb"))))
+        );
+        assert_eq!(
+            parse_conversation_file(&dir.join(format!("{uuid}.db"))),
+            Some((uuid, dir.join(format!("{uuid}.db"))))
+        );
+        assert_eq!(
+            parse_conversation_file(&dir.join(format!("{uuid}.db-wal"))),
+            Some((uuid, dir.join(format!("{uuid}.db"))))
+        );
+        assert_eq!(parse_conversation_file(&dir.join(format!("{uuid}.db-shm"))), None);
+        assert_eq!(parse_conversation_file(&dir.join("index.db")), None);
     }
 
     #[test]
