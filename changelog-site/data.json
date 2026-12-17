@@ -1,6 +1,17 @@
 [
   {
     "version": "Unreleased",
+    "date": "2026-12-17",
+    "commits": [
+      {
+        "hash": "ed6c6a7",
+        "subject": "fix(antigravity): 补齐 MODEL_PLACEHOLDER_M437 → gemini-4-carbon 映射",
+        "date": "2026-12-17"
+      }
+    ]
+  },
+  {
+    "version": "0.8.26",
     "date": "2026-12-15",
     "commits": [
       {
