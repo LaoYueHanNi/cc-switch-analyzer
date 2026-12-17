@@ -51,6 +51,7 @@ pub const DEFAULT_MODEL_MAP: &[(&str, &str)] = &[
     ("MODEL_PLACEHOLDER_M403", "claude-sonnet-5-5-low"),
     ("MODEL_PLACEHOLDER_M418", "gemini-4-argon-trial"),
     ("MODEL_PLACEHOLDER_M419", "gemini-4-argon-trial"),
+    ("MODEL_PLACEHOLDER_M437", "gemini-4-carbon"),
     ("MODEL_PLACEHOLDER_M438", "gemini-4-carbon"),
     ("MODEL_PLACEHOLDER_M525", "gemini-4-hydrogen"),
     ("MODEL_PLACEHOLDER_M526", "gemini-4-hydrogen"),
