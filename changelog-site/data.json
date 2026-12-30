@@ -1,6 +1,22 @@
 [
   {
     "version": "Unreleased",
+    "date": "2026-12-31",
+    "commits": [
+      {
+        "hash": "c842342",
+        "subject": "fix(daemon): 修复双进程分离后界面卡死",
+        "date": "2026-12-31"
+      },
+      {
+        "hash": "704d39c",
+        "subject": "chore: add .agents/environment.json for remote Tauri builds (#9)",
+        "date": "2026-12-20"
+      }
+    ]
+  },
+  {
+    "version": "0.8.27",
     "date": "2026-12-17",
     "commits": [
       {
