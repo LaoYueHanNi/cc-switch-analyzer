@@ -15,7 +15,7 @@ pub struct MenubarStatus {
 }
 
 /// 查询菜单栏显示状态
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_menubar_status(
     state: State<crate::AppState>,
     menubar: State<Mutex<MenubarHandle>>,
@@ -61,7 +61,7 @@ pub fn get_menubar_status(
 }
 
 /// 启停菜单栏显示（仅 macOS）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn toggle_menubar_display(
     enabled: bool,
     state: State<crate::AppState>,

@@ -276,19 +276,44 @@ fn on_main<T: Send + 'static>(app: &AppHandle, f: impl FnOnce(&AppHandle) -> Res
     rx.recv().map_err(|e| e.to_string())?
 }
 
+/// 双进程模式下“进入后台”的进行中标志：窗口关闭事件与设置页命令可能几乎同时触发，
+/// 只允许一个后台线程执行“保存几何 → 通知 Daemon → 退出 GUI”。
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static BACKGROUND_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
+
 pub fn enter_headless_mode(app: &AppHandle) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         // macOS / Windows 双进程模式：后台服务常驻独立 --daemon 进程，进入后台直接保存几何并退出 GUI，
         // 由 OS 100% 回收 WebView / 图形框架内存。
-        save_geometry(app);
-        crate::services::daemon_ipc::notify_gui_alive(false, None);
-        if let Some(flags) = app.try_state::<crate::ExitFlags>() {
-            flags.should_exit.store(true, Ordering::SeqCst);
-            flags.keep_daemon.store(true, Ordering::SeqCst);
+        // 保存几何与通知 Daemon 都要写 SQLite / 走 Loopback IPC，Daemon 正忙时可能等待数秒；
+        // 这些工作必须在后台线程做，不能冻结 UI 线程（关闭窗口事件、命令回调）。
+        if BACKGROUND_EXIT_PENDING.swap(true, Ordering::AcqRel) {
+            return Ok(());
         }
-        log::info!("[Headless] 进入后台模式：退出 GUI 进程，保留后台 Daemon 常驻");
-        app.exit(0);
+        if let Some(window) = app.get_webview_window(MAIN_LABEL) {
+            let _ = window.hide();
+        }
+        let app_for_thread = app.clone();
+        let spawned = std::thread::Builder::new()
+            .name("enter-background".into())
+            .spawn(move || {
+                save_geometry(&app_for_thread);
+                crate::services::daemon_ipc::notify_gui_alive(false, None);
+                if let Some(flags) = app_for_thread.try_state::<crate::ExitFlags>() {
+                    flags.should_exit.store(true, Ordering::SeqCst);
+                    flags.keep_daemon.store(true, Ordering::SeqCst);
+                }
+                log::info!("[Headless] 进入后台模式：退出 GUI 进程，保留后台 Daemon 常驻");
+                app_for_thread.exit(0);
+            });
+        if let Err(e) = spawned {
+            BACKGROUND_EXIT_PENDING.store(false, Ordering::Release);
+            if let Some(window) = app.get_webview_window(MAIN_LABEL) {
+                let _ = window.show();
+            }
+            return Err(format!("启动进入后台线程失败: {e}"));
+        }
         return Ok(());
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

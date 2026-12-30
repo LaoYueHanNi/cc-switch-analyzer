@@ -702,10 +702,15 @@ pub fn list_databases(state: State<AppState>) -> Result<Vec<SourceInfo>, String>
     Ok(sources.iter().map(|s| s.to_info()).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn refresh_database(state: State<AppState>) -> Result<RefreshResult, String> {
     let _ = crate::commands::cursor::sync_and_reload_if_needed(&state);
 
+    // macOS / Windows 双进程：本地采集只归 Daemon，GUI 只读 Daemon 写入的结果，
+    // 通过下方 mtime 变更检测读取新数据，不再自己写 pricing.db（否则两个进程会
+    // 同时扫描同一批源并争抢 SQLite 写锁）。Linux 单进程回退仍在当前进程采集，
+    // 由 collection_gate 防止与后台线程重复扫描。
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     crate::services::background_collection::collect_local_sources(&state)?;
     let (dsh_plugin_mode, dsh_plugin_dir) = {
         let db = state.app_db.lock().map_err(|e| e.to_string())?;
@@ -764,7 +769,7 @@ pub fn refresh_database(state: State<AppState>) -> Result<RefreshResult, String>
     Ok(RefreshResult { has_new: true, record_count: Some(count) })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_dsh_now(state: State<AppState>) -> Result<crate::services::dsh_scanner::DshScanResult, String> {
     // 1. 按当前模式扫描入库(插件数据 / 会话日志)
     let (result, dsh_available) = {
@@ -798,7 +803,7 @@ pub fn scan_dsh_now(state: State<AppState>) -> Result<crate::services::dsh_scann
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_minimax_now(state: State<AppState>) -> Result<crate::services::dsh_scanner::DshScanResult, String> {
     // 1. 扫描 MiniMax 会话日志入库(~/.minimax/v2/sessions,增量)
     let (result, minimax_available) = {
@@ -848,7 +853,7 @@ pub fn scan_minimax_now(state: State<AppState>) -> Result<crate::services::dsh_s
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_kimi_now(state: State<AppState>) -> Result<crate::services::dsh_scanner::DshScanResult, String> {
     // 1. 扫描 Kimi 会话日志入库(增量)
     let (result, kimi_available) = {
@@ -899,7 +904,7 @@ pub fn scan_kimi_now(state: State<AppState>) -> Result<crate::services::dsh_scan
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_pi_now(state: State<AppState>) -> Result<crate::services::dsh_scanner::DshScanResult, String> {
     // 1. 扫描 pi / oh-my-pi 会话日志入库(增量)
     let (result, pi_available) = {
@@ -954,7 +959,7 @@ pub fn scan_pi_now(state: State<AppState>) -> Result<crate::services::dsh_scanne
 ///
 /// 只读取 magpie 网关自己的请求记录,不读取其从 agent 会话日志扫描的用量;
 /// 扫描幂等,重复调用靠内容哈希主键去重。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_magpie_now(
     state: State<AppState>,
 ) -> Result<crate::services::dsh_scanner::DshScanResult, String> {
@@ -997,7 +1002,7 @@ pub fn scan_magpie_now(
 /// 与其他扫描型源不同：Antigravity 的 token 用量不写磁盘，只能向运行中的
 /// language server 用 RPC 取。因此 IDE 未打开时会返回 Err（错误信息直接展示给
 /// 用户，说明需要保持 Antigravity 打开），而不是静默返回 0 条。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_antigravity_now(
     state: State<AppState>,
 ) -> Result<crate::services::dsh_scanner::DshScanResult, String> {
@@ -1048,7 +1053,7 @@ pub fn scan_antigravity_now(
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_proma_now(state: State<AppState>) -> Result<crate::services::dsh_scanner::DshScanResult, String> {
     // 1. 扫描 Proma 会话日志入库(~/.proma/agent-sessions,增量)
     let (result, proma_available) = {

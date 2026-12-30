@@ -383,7 +383,7 @@ mod imp {
         }
     }
 
-    fn run_ipc_loop<F>(
+    pub(super) fn run_ipc_loop<F>(
         listener: TcpListener,
         expected_token: String,
         shutdown: Arc<AtomicBool>,
@@ -396,9 +396,20 @@ mod imp {
                 break;
             }
             let Ok(stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            handle_client(stream, &expected_token, &*handler);
+            // 每个连接独立线程：ReloadConfig（重建数据源）、SetHttpService（停止并 join
+            // HTTP 监听线程）等慢命令不得阻塞 Ping / GetStatus / SetGuiAlive 等轻量请求。
+            let token = expected_token.clone();
+            let handler = handler.clone();
+            let spawned = std::thread::Builder::new()
+                .name("daemon-ipc-client".into())
+                .spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    handle_client(stream, &token, &*handler);
+                });
+            if let Err(e) = spawned {
+                log::warn!("[DaemonIPC] 启动 IPC 处理线程失败: {e}");
+            }
         }
     }
 
@@ -660,5 +671,54 @@ mod tests {
     fn current_process_pid_is_alive() {
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
+    }
+
+    #[test]
+    fn slow_handler_does_not_block_other_connections() {
+        use std::sync::atomic::AtomicBool as TestAtomicBool;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_token();
+        let expected = token.clone();
+        let shutdown = std::sync::Arc::new(TestAtomicBool::new(false));
+        let handler = std::sync::Arc::new(|cmd: DaemonCommand| match cmd {
+            DaemonCommand::GetStatus => {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                DaemonResponse::Ok
+            }
+            DaemonCommand::Ping => DaemonResponse::Pong {
+                pid: std::process::id(),
+                version: CURRENT_VERSION.to_string(),
+            },
+            _ => DaemonResponse::Ok,
+        });
+        let server_shutdown = shutdown.clone();
+        let server = std::thread::spawn(move || {
+            imp::run_ipc_loop(listener, expected, server_shutdown, handler);
+        });
+        let meta = DaemonMeta {
+            pid: std::process::id(),
+            port,
+            token,
+            version: CURRENT_VERSION.to_string(),
+        };
+
+        // 一个慢命令占住连接期间，另一个连接上的轻量请求仍应立即得到响应。
+        let slow_meta = meta.clone();
+        let slow = std::thread::spawn(move || send_command_to(&slow_meta, DaemonCommand::GetStatus));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let resp = send_command_to(&meta, DaemonCommand::Ping).unwrap();
+        assert!(matches!(resp, DaemonResponse::Pong { .. }));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "Ping 被慢命令阻塞: {:?}",
+            started.elapsed()
+        );
+        assert!(slow.join().unwrap().is_ok());
+
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
     }
 }

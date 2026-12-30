@@ -15,7 +15,7 @@ pub fn get_background_mode(state: State<'_, HeadlessState>) -> HeadlessStatus {
 ///
 /// **注意这是配置而非动作**：只影响之后点关闭按钮的行为，不会销毁当前窗口。
 /// 想立刻进入后台模式用 `toggle_headless_mode`，或点菜单栏/托盘的「进入后台模式」。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_background_mode(
     app: tauri::AppHandle,
     enabled: bool,
@@ -30,7 +30,7 @@ pub fn set_background_mode(
 
 /// **立即**切换后台模式：当前在后台则重建窗口返回界面，否则销毁窗口进入后台。
 /// 返回切换后是否处于后台模式。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn toggle_headless_mode(app: tauri::AppHandle) -> Result<bool, String> {
     headless::toggle_headless(&app)
 }
@@ -45,7 +45,7 @@ pub fn consume_pending_update() -> bool {
 }
 
 /// 优雅停止后台 Daemon 进程（用于自动更新安装前，避免旧版 Daemon 残留）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shutdown_daemon() {
     crate::services::daemon_ipc::request_shutdown();
 }

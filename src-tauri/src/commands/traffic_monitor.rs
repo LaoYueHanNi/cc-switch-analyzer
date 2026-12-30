@@ -16,7 +16,7 @@ pub struct TmServiceStatus {
 }
 
 /// 查询 TrafficMonitor 插件服务状态
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_http_service_status(
     state: State<crate::AppState>,
     tm_server: State<Mutex<TrafficMonitorServerHandle>>,
@@ -74,7 +74,7 @@ pub fn get_http_service_status(
 }
 
 /// 启停 TrafficMonitor 插件服务
-#[tauri::command]
+#[tauri::command(async)]
 pub fn toggle_http_service(
     enabled: bool,
     state: State<crate::AppState>,
