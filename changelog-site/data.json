@@ -1,6 +1,22 @@
 [
   {
     "version": "Unreleased",
+    "date": "2027-01-02",
+    "commits": [
+      {
+        "hash": "d49f84e",
+        "subject": "refactor(session)!: 重构多源会话分析模块、归并子代理并移除任务模块",
+        "date": "2027-01-02"
+      },
+      {
+        "hash": "73f13df",
+        "subject": "feat(antigravity): 支持多端点并行发现与逐会话回退采集",
+        "date": "2027-01-02"
+      }
+    ]
+  },
+  {
+    "version": "0.8.28",
     "date": "2026-12-31",
     "commits": [
       {
