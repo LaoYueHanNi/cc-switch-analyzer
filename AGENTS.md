@@ -31,18 +31,18 @@
 ```text
 src/                      # Vue 3 前端
   components/             # common/, charts/, layout/settings/, model/, pricing/,
-                          # provider/, session/, task/ 等 UI 组件
+                          # provider/, session/ 等 UI 组件
   views/                  # ByModel, ByProvider, TrendAnalysis, SessionAnalysis,
-                          # RealtimeToken, PricingCalculator, Task, TaskDetail
-  stores/                 # database, filter, pricing, query, task, theme, updater
+                          # RealtimeToken, PricingCalculator
+  stores/                 # database, filter, pricing, query, theme, updater
   composables/            # 数据加载、定价覆盖、会话恢复、实时轮询、Token 输入等
   platform/               # index.ts 导出适配器；tauri.ts 封装 IPC；types.ts 定义契约
   types/                  # 前端数据类型
-  utils/                  # 格式化、定价、模型家族、颜色等工具
+  utils/                  # 格式化、定价、模型家族、颜色、会话客户端元数据等工具
 
 src-tauri/
   src/commands/           # database, cursor, pricing, query, session_manager,
-                          # session_title, task, traffic_monitor, menubar, headless
+                          # session_query, traffic_monitor, menubar, headless
   src/services/           # DataSource 与查询管道、各源 *_db / *_scanner、
                           # 会话元数据、today_query、http_server、menubar、headless
   src/lib.rs              # 应用入口、共享状态、托盘与 IPC 注册
@@ -99,7 +99,7 @@ Git Bash 中可通过 `powershell.exe -Command` 调用上述脚本。产出自�
 
 - 前端通过 `src/platform/index.ts` 导出的 `platformAdapter` 调用后端，不在视图里直接调用 Tauri API。
 - 数据源类型与规范名由 `services/data_source.rs::DbType` 定义：`CCS`、`OpenCode`、`AIProxy`、`Cursor`、`ZCode`、`Proma`、`DSH`、`MiniMax`、`Antigravity`、`Kimi`、`PI`、`Magpie`。
-- `SourceCapabilities` 声明会话管理、项目归属和增量扫描能力；用量统计可用不代表该源支持会话管理或终端恢复。
+- `SourceCapabilities` 声明 `session_granularity`（`Real` / `None`）、`project_kind`（`LocalPath` / `Workspace` / `None`）、`fallback_group_by_source` 和 `incremental_scan` 正交能力，外部会话元数据同步通过 `DataSource::sync_session_metadata` 可选钩子下沉至各源；支持会话统计不代表支持该终端的恢复命令（见[会话重构决策](docs/decisions/implemented/2027-01-02-session-module-redesign.md)）。
 - 持久化数据源时同时保存路径和类型。扫描源可能共用 `pricing.db`，mtime 缓存键必须包含 `db_type` 与路径。
 - 跨源优先级去重在查询侧进行（`services/dedup.rs`，见[决策记录](docs/decisions/implemented/2026-10-24-cross-source-priority-dedup.md)与[去重键抽象](docs/decisions/implemented/2026-10-24-dedup-key-abstraction.md)）：端侧直录源（DSH、Cursor、OpenCode、ZCode、MiniMax、Proma、Antigravity、Kimi、PI）优先保留；统一网关源（AIProxy、Magpie、CCS）中与端侧同一请求的记录被丢弃，未配对的网关记录保留。配对按去重键强弱两阶段：强键 `RequestId`（应用库 request_id 主键，相等即判定；当前各源体系互不相干故跨源恒走弱键，为将来共享真实请求 ID 就位）优先，弱键（四类 Token 一致 + 「创建时刻+耗时」对齐窗口 + 一对一占用）兜底。落库不动，各源保留完整原始账本；新增数据源须同步 `CROSS_SOURCE_TIER1/TIER2`，能提供行唯一键时在 SELECT 带出 `request_id`，无则空串走纯弱键。
 
@@ -112,7 +112,7 @@ Git Bash 中可通过 `powershell.exe -Command` 调用上述脚本。产出自�
 ### 数据库与扫描入库
 
 - **外部 SQLite**：使用 `rusqlite::SQLITE_OPEN_READ_ONLY` 打开；包括 ZCode 和 MiniMax 的扫描输入库。
-- **应用自有库**：`~/.cc-switch-analyzer/pricing.db` 可读写，保存定价、设置、任务、会话元数据以及扫描型源的派生用量。
+- **应用自有库**：`~/.cc-switch-analyzer/pricing.db` 可读写，保存定价、设置、会话元数据（`sessions` 表）以及扫描型源的派生用量。
 - **扫描型源**：ZCode、Proma、DSH、MiniMax、Antigravity、Kimi、PI、Magpie 的用量写入 `session_request_logs`，增量状态保存在 `session_log_sync`；读取侧通过对应 `*_db.rs` 查询应用库。
 - **Cursor**：CSV 与归因缓存按账号放在 `~/.cc-switch-analyzer/cursor-cache/<userId>/`，不改 Cursor 原始用量数据。
 
@@ -121,9 +121,9 @@ Git Bash 中可通过 `powershell.exe -Command` 调用上述脚本。产出自�
 | 数据源 | 当前采集方式与注意点 |
 |--------|--------------------|
 | ZCode | 只读 `~/.zcode/cli/db/db.sqlite` 的用量，增量备份到应用库，已导入历史不随源库的 30 天裁剪删除 |
-| Proma | 扫描 `~/.proma/agent-sessions/*.jsonl`，兼容 SDK / AgentMessage 格式，从索引补充项目归属 |
+| Proma | 扫描 `~/.proma/agent-sessions/*.jsonl`，兼容 SDK / AgentMessage 格式，从索引补充工作区归属（`project_kind=workspace`）与会话标题 |
 | MiniMax Code | 优先只读 `~/.minimax/v2/sqlite/runtime-state.sqlite`，无 SQLite 时回退旧版 JSONL；SQLite 行须携带 `request_duration_ms`，避免把累计上下文快照计为单次消耗 |
-| Antigravity | 从 `~/.gemini/antigravity*` 会话目录发现 ID，通过正在运行的 language server RPC 读取用量；IDE 关闭时仍可查询已导入历史 |
+| Antigravity | 从 `~/.gemini/antigravity*` 会话目录发现 ID，通过正在运行的 language server RPC 读取用量；只读 `conversation_summaries.db` 同步原生标题、本地工作区路径与父子代理归属（子代理自动归并至顶层父会话，展开可见子代理明细）；IDE 关闭时仍可查询已导入历史 |
 | Kimi | 扫描 Kimi CLI / Kimi Code / Kimi Work 的 `wire.jsonl` 用量事件，并导入会话标题、项目路径 |
 | PI | 合并 pi、oh-my-pi CLI 与 OMP 桌面版 profiles 的会话 JSONL，按请求去重；设置页展示全部实际扫描根 |
 | Magpie | 只读 magpie 网关请求账本 `usage.jsonl`（`$XDG_CONFIG_HOME/magpie` 优先，否则 `~/.config/magpie`），按整行内容哈希 + 字节偏移增量导入；模型名取供应商实际应答模型（`served` 优先，回退发送名 `model`、请求名 `req`）；不接 `routing/`、`usage-others/` 与客户端上报（`source=reported`）记录 |
@@ -136,8 +136,8 @@ Magpie 的配置目录按 `$XDG_CONFIG_HOME`（仅绝对路径生效）解析为
 
 由应用库 `settings.dsh_use_plugin` 切换，默认使用会话扫描：
 
-- **会话扫描**（`dsh_scanner.rs`）：读取 `~/.dsh/sessions/**/session.jsonl.zstd|.jsonl`；`DshParseState` 按 step 跨行维护状态，以 `step/start`、首个 `assistant/chunk` 和 `assistant/message` 推算耗时与首字时间。
-- **插件数据**（`dsh_plugin_scanner.rs`）：读取 [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage) 写入的按天 JSONL，直接提取 `latencyMs` / `firstTokenLatencyMs`。目录优先使用设置中的 `dsh_plugin_data_dir`，否则按 `$DSH_HOME/token-usage` 或 `~/.dsh/token-usage` 解析。
+- **会话扫描**（`dsh_scanner.rs`）：读取 `~/.dsh/sessions/**/session.jsonl.zstd|.jsonl`；`DshParseState` 按 step 跨行维护状态，以 `step/start`、首个 `assistant/chunk` 和 `assistant/message` 推算耗时与首字时间，并提取 `cwd`、`session/title`（last-wins，兜底首条用户消息）以及 `subagent/catalog`、`subagent/descriptor`、`origin=subagent|side` 的父子代理归属（普通 fork 保持独立）。
+- **插件数据**（`dsh_plugin_scanner.rs`）：读取 [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage) 写入的按天 JSONL，直接提取 `latencyMs` / `firstTokenLatencyMs`；同时同步插件目录 `sessions.json` 的原生标题、`cwd` 与子代理归属（与会话扫描共用 `sync_dsh_session_metadata`）。目录优先使用设置中的 `dsh_plugin_data_dir`，否则按 `$DSH_HOME/token-usage` 或 `~/.dsh/token-usage` 解析。
 
 两种来源统一为 `ParsedRow` 并通过 `scan_file_incremental` 写入应用库（规范 source 为 `DSH`）。扫描旧行时仍需解析以重建跨行状态，仅让 offset 之后的新行入库。读取侧 `dsh_db.rs` 与扫描模式无关；Rust 后台采集、手动扫描与 `source_mtime` 按当前模式及自定义目录路由。
 
@@ -155,11 +155,13 @@ CCS 会话日志同步记录可按 OpenCode、Claude Code、Codex、Grok Build�
 
 `DataSource::stream_records` 的秒级游标采用闭式语义：返回 `created_at >= since`，前端 `useRealtimePolling` 用指纹去重，避免漏掉同秒后到的记录；指纹优先用记录主键 `requestId`（稳定不受落库后 UPDATE 影响），为空退回七元组组合。实时响应为 `RealtimeLogsPage { logs, absorbed }`：`absorbed` 是本轮被端侧吸收的网关行 request_id 清单，前端据此移除早前轮次已显示的残留行（两源扫描轮错峰跨过轮询边界时网关行会先被单独放出一轮）。实时响应保留重映射前的 `sourceSessionId` 参与指纹，`sessionId` 的 Codex 会话归属映射变化不得导致重复追加。实时页按数据源展示，分别显示首字、耗时与输出/总速度；缺失指标不伪造。
 
-### 会话与终端启动
+### 会话分析与终端启动
 
-`session_manager.rs` 和 `multi_terminal.rs` 在 Windows / macOS 支持启动、恢复 Claude Code、OpenCode、Codex、Grok Build，并支持任务分屏。支持某源的会话统计不等于支持该终端的恢复命令。
-
-`codex_sessions.rs` 用本地 Codex 会话辅助真实 session 映射与标题识别；`grok_sessions.rs` 只读 `$GROK_HOME` 或 `~/.grok/{sessions,archived_sessions}/` 的元数据，不单独采集 Grok 用量。
+会话模块以「复盘分析为主、终端恢复为辅」重构（见[会话重构决策](docs/decisions/implemented/2027-01-02-session-module-redesign.md)与[移除任务模块决策](docs/decisions/implemented/2027-01-02-remove-task-module.md)）：
+- 纳入全部 9 个真实会话源（CCS、OpenCode、Kimi、PI、DSH、Proma、Antigravity、ZCode、MiniMax），排除 Cursor（按日聚合）与纯网关源 AIProxy / Magpie；始终先在全量已启用源上做跨源优先级去重再按能力过滤。
+- `RawRecord.client_hint` 透出 CCS `app_type`，会话页按真实客户端/工具粒度展示与筛选；自带独立筛选条（默认近 7 天，不与主页 `FilterBar` 互相触发）、「按分组（本地项目 / 工作区与应用分组 / 未归属）」「全部会话流」双视图、分页列表与展开单会话按需懒加载。
+- `session_manager.rs` 在 Windows / macOS 仅对白名单 CLI（Claude Code、OpenCode、Codex、Grok Build）提供终端启动与会话恢复；其余源保持只读复盘与复制 Session ID。外部会话文件严格只读，不提供删除外部文件功能。
+- `codex_sessions.rs` 用本地 Codex 会话辅助真实 session 映射与标题识别；`grok_sessions.rs` 只读 `$GROK_HOME` 或 `~/.grok/{sessions,archived_sessions}/` 的元数据，不单独采集 Grok 用量。
 
 ### 定价页与 Token 输入
 

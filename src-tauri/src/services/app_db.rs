@@ -119,6 +119,12 @@ impl AppDbService {
         if version < 18 {
             self.migrate_v18()?;
         }
+        if version < 19 {
+            self.migrate_v19()?;
+        }
+        if version < 20 {
+            self.migrate_v20()?;
+        }
 
         Ok(())
     }
@@ -569,196 +575,123 @@ impl AppDbService {
         self.set_schema_version(18)
     }
 
-    // ========== 任务 CRUD ==========
+    /// 迁移 v19：会话模块重构 + 彻底清理任务与旧 session_titles 表。
+    /// - `sessions` 表幂等补齐 `db_type` / `client_type` / `project_kind` / `updated_at`
+    /// - 回填存量 `sessions.source` 到规范 `(db_type, client_type, project_kind)`，并清除 `not_found` 占位行
+    /// - 删除不再使用的 `session_titles`、`task_sessions`、`tasks` 表
+    fn migrate_v19(&mut self) -> Result<(), String> {
+        let existing_cols: std::collections::HashSet<String> = {
+            let mut stmt = self
+                .db
+                .prepare("PRAGMA table_info(sessions)")
+                .map_err(|e| format!("读取 sessions 列信息失败: {}", e))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("读取 sessions 列名失败: {}", e))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
 
-    pub fn list_tasks(&self) -> Result<Vec<Task>, String> {
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT id, title, description, status, created_at, updated_at
-                 FROM tasks ORDER BY updated_at DESC, id DESC",
-            )
-            .map_err(|e| format!("查询任务列表失败: {}", e))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(Task {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    description: row.get(2)?,
-                    status: row.get(3)?,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
-                })
-            })
-            .map_err(|e| format!("查询任务列表失败: {}", e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("读取任务失败: {}", e))?);
-        }
-        Ok(out)
-    }
-
-    pub fn get_task(&self, id: i64) -> Result<Option<Task>, String> {
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT id, title, description, status, created_at, updated_at
-                 FROM tasks WHERE id = ?",
-            )
-            .map_err(|e| format!("查询任务失败: {}", e))?;
-        let mut rows = stmt
-            .query_map([id], |row| {
-                Ok(Task {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    description: row.get(2)?,
-                    status: row.get(3)?,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
-                })
-            })
-            .map_err(|e| format!("查询任务失败: {}", e))?;
-        if let Some(r) = rows.next() {
-            Ok(Some(r.map_err(|e| format!("读取任务失败: {}", e))?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn create_task(
-        &self,
-        title: &str,
-        description: &str,
-        status: &str,
-    ) -> Result<i64, String> {
-        if title.trim().is_empty() {
-            return Err("任务标题不能为空".to_string());
-        }
-        if !matches!(status, "todo" | "in_progress" | "done" | "archived") {
-            return Err(format!("非法任务状态: {}", status));
-        }
-        self.db
-            .execute(
-                "INSERT INTO tasks (title, description, status) VALUES (?, ?, ?)",
-                params![title, description, status],
-            )
-            .map_err(|e| format!("创建任务失败: {}", e))?;
-        Ok(self.db.last_insert_rowid())
-    }
-
-    pub fn update_task(
-        &self,
-        id: i64,
-        title: &str,
-        description: &str,
-        status: &str,
-    ) -> Result<(), String> {
-        if title.trim().is_empty() {
-            return Err("任务标题不能为空".to_string());
-        }
-        if !matches!(status, "todo" | "in_progress" | "done" | "archived") {
-            return Err(format!("非法任务状态: {}", status));
-        }
-        let affected = self
-            .db
-            .execute(
-                "UPDATE tasks
-                 SET title = ?, description = ?, status = ?,
-                     updated_at = strftime('%s','now')
-                 WHERE id = ?",
-                params![title, description, status, id],
-            )
-            .map_err(|e| format!("更新任务失败: {}", e))?;
-        if affected == 0 {
-            return Err(format!("任务 {} 不存在", id));
-        }
-        Ok(())
-    }
-
-    pub fn delete_task(&self, id: i64) -> Result<(), String> {
-        let affected = self
-            .db
-            .execute("DELETE FROM tasks WHERE id = ?", params![id])
-            .map_err(|e| format!("删除任务失败: {}", e))?;
-        if affected == 0 {
-            return Err(format!("任务 {} 不存在", id));
-        }
-        // ON DELETE CASCADE 会自动清掉 task_sessions
-        Ok(())
-    }
-
-    pub fn list_task_sessions(&self, task_id: i64) -> Result<Vec<TaskSession>, String> {
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT task_id, session_id, source, project_dir, title, added_at
-                 FROM task_sessions
-                 WHERE task_id = ?
-                 ORDER BY added_at DESC, session_id ASC",
-            )
-            .map_err(|e| format!("查询任务会话失败: {}", e))?;
-        let rows = stmt
-            .query_map([task_id], |row| {
-                Ok(TaskSession {
-                    task_id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    source: row.get(2)?,
-                    project_dir: row.get(3)?,
-                    title: row.get(4)?,
-                    added_at: row.get(5)?,
-                })
-            })
-            .map_err(|e| format!("查询任务会话失败: {}", e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("读取任务会话失败: {}", e))?);
-        }
-        Ok(out)
-    }
-
-    pub fn add_task_sessions(
-        &self,
-        task_id: i64,
-        sessions: &[TaskSessionInput],
-    ) -> Result<(), String> {
-        if sessions.is_empty() {
-            return Ok(());
-        }
-        // 校验 task 存在
-        self.get_task(task_id)?
-            .ok_or_else(|| format!("任务 {} 不存在", task_id))?;
-        let tx = self
-            .db
-            .unchecked_transaction()
-            .map_err(|e| format!("开启事务失败: {}", e))?;
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO task_sessions
-                        (task_id, session_id, source, project_dir, title, added_at)
-                     VALUES (?, ?, ?, ?, ?, strftime('%s','now'))",
-                )
-                .map_err(|e| format!("准备插入任务会话失败: {}", e))?;
-            for s in sessions {
-                stmt.execute(params![
-                    task_id,
-                    s.session_id,
-                    s.source,
-                    s.project_dir,
-                    s.title
-                ])
-                .map_err(|e| format!("插入任务会话失败: {}", e))?;
+        let alter_cols = [
+            ("db_type", "ALTER TABLE sessions ADD COLUMN db_type TEXT NOT NULL DEFAULT ''"),
+            ("client_type", "ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT ''"),
+            ("project_kind", "ALTER TABLE sessions ADD COLUMN project_kind TEXT NOT NULL DEFAULT 'none'"),
+            ("updated_at", "ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (col, sql) in alter_cols {
+            if !existing_cols.contains(col) {
+                self.db
+                    .execute_batch(sql)
+                    .map_err(|e| format!("迁移 v19 添加 sessions.{} 列失败: {}", col, e))?;
             }
         }
-        // 顺带刷新任务的 updated_at
-        tx.execute(
-            "UPDATE tasks SET updated_at = strftime('%s','now') WHERE id = ?",
-            params![task_id],
-        )
-        .map_err(|e| format!("刷新任务时间失败: {}", e))?;
-        tx.commit()
-            .map_err(|e| format!("提交任务会话失败: {}", e))?;
-        Ok(())
+
+        // 回填存量 sessions 行到规范字段
+        self.db
+            .execute_batch(
+                "DELETE FROM sessions WHERE source = 'not_found';
+
+                UPDATE sessions
+                SET db_type = CASE
+                        WHEN db_type <> '' THEN db_type
+                        WHEN source IN ('claudecode', 'claude', 'codex', 'grokbuild') THEN 'CCS'
+                        WHEN source = 'opencode' THEN 'OpenCode'
+                        WHEN source IN ('kimi', 'Kimi') THEN 'Kimi'
+                        WHEN source IN ('pi', 'PI') THEN 'PI'
+                        WHEN source IN ('dsh', 'DSH') THEN 'DSH'
+                        WHEN source IN ('proma', 'Proma') THEN 'Proma'
+                        WHEN source IN ('zcode', 'ZCode') THEN 'ZCode'
+                        WHEN source IN ('minimax', 'MiniMax') THEN 'MiniMax'
+                        WHEN source IN ('antigravity', 'Antigravity') THEN 'Antigravity'
+                        ELSE ''
+                    END,
+                    client_type = CASE
+                        WHEN client_type <> '' THEN client_type
+                        WHEN source IN ('claudecode', 'claude') THEN 'claude'
+                        WHEN source = 'codex' THEN 'codex'
+                        WHEN source = 'grokbuild' THEN 'grokbuild'
+                        WHEN source = 'opencode' THEN 'opencode'
+                        WHEN source IN ('kimi', 'Kimi') THEN 'kimi'
+                        WHEN source IN ('pi', 'PI') THEN 'pi'
+                        WHEN source IN ('dsh', 'DSH') THEN 'dsh'
+                        WHEN source IN ('proma', 'Proma') THEN 'proma'
+                        WHEN source IN ('zcode', 'ZCode') THEN 'zcode'
+                        WHEN source IN ('minimax', 'MiniMax') THEN 'minimax'
+                        WHEN source IN ('antigravity', 'Antigravity') THEN 'antigravity'
+                        ELSE ''
+                    END,
+                    project_kind = CASE
+                        WHEN project_kind <> 'none' THEN project_kind
+                        WHEN project_dir = '' THEN 'none'
+                        WHEN source IN ('proma', 'Proma') THEN 'workspace'
+                        WHEN source IN ('claudecode', 'claude', 'codex', 'grokbuild', 'opencode', 'kimi', 'Kimi', 'pi', 'PI', 'dsh', 'DSH') THEN 'local_path'
+                        ELSE 'none'
+                    END,
+                    updated_at = CASE
+                        WHEN updated_at > 0 THEN updated_at
+                        ELSE strftime('%s','now')
+                    END;
+
+                DROP TABLE IF EXISTS session_titles;
+                DROP TABLE IF EXISTS task_sessions;
+                DROP TABLE IF EXISTS tasks;",
+            )
+            .map_err(|e| format!("迁移 v19 回填 sessions 与清理旧表失败: {}", e))?;
+
+        self.set_schema_version(19)
+    }
+
+    /// 迁移 v20：`sessions` 表增加 `parent_session_id` 与 `agent_name`，
+    /// 支持子代理会话（如 Antigravity subagent / swarm worker）归并到父会话统计与展示。
+    fn migrate_v20(&mut self) -> Result<(), String> {
+        let existing_cols: std::collections::HashSet<String> = {
+            let mut stmt = self
+                .db
+                .prepare("PRAGMA table_info(sessions)")
+                .map_err(|e| format!("读取 sessions 列信息失败: {}", e))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("读取 sessions 列名失败: {}", e))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        let alter_cols = [
+            ("parent_session_id", "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT NOT NULL DEFAULT ''"),
+            ("agent_name", "ALTER TABLE sessions ADD COLUMN agent_name TEXT NOT NULL DEFAULT ''"),
+        ];
+        for (col, sql) in alter_cols {
+            if !existing_cols.contains(col) {
+                self.db
+                    .execute_batch(sql)
+                    .map_err(|e| format!("迁移 v20 添加 sessions.{} 列失败: {}", col, e))?;
+            }
+        }
+        self.db
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);",
+            )
+            .map_err(|e| format!("迁移 v20 创建 parent 索引失败: {}", e))?;
+
+        self.set_schema_version(20)
     }
 
     // ========== 设置管理 ==========
@@ -1600,41 +1533,6 @@ impl AppDbService {
         Ok(())
     }
 
-    // ========== 会话标题 ==========
-
-    pub fn get_session_titles(&self, session_ids: &[String]) -> Result<HashMap<String, (String, String)>, String> {
-        if session_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let placeholders: Vec<String> = session_ids.iter().map(|_| "?".to_string()).collect();
-        let sql = format!(
-            "SELECT session_id, title, COALESCE(source, '') FROM session_titles WHERE session_id IN ({})",
-            placeholders.join(",")
-        );
-        let refs: Vec<&dyn rusqlite::types::ToSql> = session_ids
-            .iter()
-            .map(|s| s as &dyn rusqlite::types::ToSql)
-            .collect();
-        let mut stmt = self.db.prepare(&sql).map_err(|e| format!("查询会话标题失败: {}", e))?;
-        let rows = stmt.query_map(refs.as_slice(), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        }).map_err(|e| format!("查询会话标题失败: {}", e))?;
-        let mut result = HashMap::new();
-        for row in rows {
-            let (sid, title, source) = row.map_err(|e| format!("读取会话标题失败: {}", e))?;
-            result.insert(sid, (title, source));
-        }
-        Ok(result)
-    }
-
-    pub fn save_session_title(&self, session_id: &str, title: &str, source: &str) -> Result<(), String> {
-        self.db.execute(
-            "INSERT OR REPLACE INTO session_titles (session_id, title, source, created_at) VALUES (?, ?, ?, strftime('%s','now'))",
-            params![session_id, title, source],
-        ).map_err(|e| format!("保存会话标题失败: {}", e))?;
-        Ok(())
-    }
-
     // ========== sessions 表 ==========
 
     pub fn get_sessions(&self, session_ids: &[String]) -> Result<HashMap<String, (String, String, String)>, String> {
@@ -1663,29 +1561,227 @@ impl AppDbService {
         Ok(result)
     }
 
+    /// 批量读取 sessions 表的完整结构化元数据（v19）
+    pub fn get_session_metas(&self, session_ids: &[String]) -> Result<HashMap<String, SessionMetaRow>, String> {
+        if session_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // 分批避免 SQLite SQLITE_MAX_VARIABLE_NUMBER（默认 999）超限
+        let mut result = HashMap::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(500) {
+            let placeholders: Vec<String> = chunk.iter().map(|_| "?".to_string()).collect();
+            let sql = format!(
+                "SELECT session_id, db_type, client_type, project_dir, project_kind, title,
+                        parent_session_id, agent_name, updated_at
+                 FROM sessions
+                 WHERE session_id IN ({})",
+                placeholders.join(",")
+            );
+            let refs: Vec<&dyn rusqlite::types::ToSql> = chunk
+                .iter()
+                .map(|s| s as &dyn rusqlite::types::ToSql)
+                .collect();
+            let mut stmt = self
+                .db
+                .prepare(&sql)
+                .map_err(|e| format!("查询 sessions 元数据失败: {}", e))?;
+            let rows = stmt
+                .query_map(refs.as_slice(), |row| {
+                    Ok(SessionMetaRow {
+                        session_id: row.get(0)?,
+                        db_type: row.get(1)?,
+                        client_type: row.get(2)?,
+                        project_dir: row.get(3)?,
+                        project_kind: row.get(4)?,
+                        title: row.get(5)?,
+                        parent_session_id: row.get(6)?,
+                        agent_name: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                })
+                .map_err(|e| format!("查询 sessions 元数据失败: {}", e))?;
+            for row in rows {
+                let meta = row.map_err(|e| format!("读取 sessions 元数据行失败: {}", e))?;
+                result.insert(meta.session_id.clone(), meta);
+            }
+        }
+        Ok(result)
+    }
+
+    /// 写入/合并单条会话元数据：空串不覆盖已有有效字段；新非空标题允许更新（覆盖旧标题，如 PI 标题重写）。
+    pub fn upsert_session_meta(
+        &self,
+        session_id: &str,
+        db_type: &str,
+        client_type: &str,
+        project_dir: &str,
+        project_kind: &str,
+        title: &str,
+        overwrite_title: bool,
+    ) -> Result<(), String> {
+        Self::upsert_session_meta_on_conn(
+            &self.db,
+            session_id,
+            db_type,
+            client_type,
+            project_dir,
+            project_kind,
+            title,
+            overwrite_title,
+        )
+    }
+
+    /// 事务内写入/合并会话元数据（供各扫描器增量入库与解析回写统一使用）。
+    ///
+    /// - 空串绝不覆盖已有非空字段（例如 DSH 插件模式无 cwd/title，不会抹掉会话扫描模式曾写入的目录与标题）
+    /// - `overwrite_title = true` 时非空新标题覆盖旧标题（如 PI/OMP 生成 AI 标题、Proma 重命名）
+    /// - `overwrite_title = false` 时仅填充空标题
+    pub fn upsert_session_meta_on_conn(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        db_type: &str,
+        client_type: &str,
+        project_dir: &str,
+        project_kind: &str,
+        title: &str,
+        overwrite_title: bool,
+    ) -> Result<(), String> {
+        Self::upsert_session_meta_with_parent_on_conn(
+            conn,
+            session_id,
+            db_type,
+            client_type,
+            project_dir,
+            project_kind,
+            title,
+            "",
+            "",
+            overwrite_title,
+        )
+    }
+
+    /// 事务内写入/合并完整会话元数据（含父子归属 `parent_session_id` 与子代理角色 `agent_name`）。
+    ///
+    /// - 空串绝不覆盖已有非空字段
+    /// - `overwrite_title = true` 时非空新标题覆盖旧标题
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_session_meta_with_parent_on_conn(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        db_type: &str,
+        client_type: &str,
+        project_dir: &str,
+        project_kind: &str,
+        title: &str,
+        parent_session_id: &str,
+        agent_name: &str,
+        overwrite_title: bool,
+    ) -> Result<(), String> {
+        if session_id.is_empty() {
+            return Ok(());
+        }
+        let normalized_kind = if project_dir.is_empty() { "none" } else { project_kind };
+        let title_update = if overwrite_title {
+            "CASE WHEN excluded.title <> '' THEN excluded.title ELSE sessions.title END"
+        } else {
+            "CASE WHEN sessions.title = '' AND excluded.title <> '' THEN excluded.title ELSE sessions.title END"
+        };
+        let sql = format!(
+            "INSERT INTO sessions (
+                session_id, project_dir, title, source, db_type, client_type,
+                project_kind, parent_session_id, agent_name, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, strftime('%s','now'))
+             ON CONFLICT(session_id) DO UPDATE SET
+               project_dir = CASE WHEN sessions.project_dir = '' AND excluded.project_dir <> '' THEN excluded.project_dir ELSE sessions.project_dir END,
+               project_kind = CASE
+                   WHEN sessions.project_dir <> '' AND sessions.project_kind <> 'none' THEN sessions.project_kind
+                   WHEN excluded.project_dir <> '' THEN excluded.project_kind
+                   ELSE sessions.project_kind
+               END,
+               title = {title_update},
+               source = CASE WHEN sessions.source = '' AND excluded.source <> '' THEN excluded.source ELSE sessions.source END,
+               db_type = CASE WHEN excluded.db_type <> '' THEN excluded.db_type ELSE sessions.db_type END,
+               client_type = CASE WHEN excluded.client_type <> '' THEN excluded.client_type ELSE sessions.client_type END,
+               parent_session_id = CASE WHEN excluded.parent_session_id <> '' THEN excluded.parent_session_id ELSE sessions.parent_session_id END,
+               agent_name = CASE WHEN excluded.agent_name <> '' THEN excluded.agent_name ELSE sessions.agent_name END,
+               updated_at = strftime('%s','now')",
+        );
+        conn.execute(
+            &sql,
+            params![
+                session_id,
+                project_dir,
+                title,
+                client_type,
+                db_type,
+                client_type,
+                normalized_kind,
+                parent_session_id,
+                agent_name,
+            ],
+        )
+        .map_err(|e| format!("保存 session 元数据失败: {}", e))?;
+        Ok(())
+    }
+
+    /// 找出指定源下在 `session_request_logs` 中存在、但在 `sessions` 表缺少标题或目录的 session_id 集合
+    pub fn find_sessions_missing_title(&self, source: &str) -> Result<std::collections::HashSet<String>, String> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT DISTINCT l.session_id
+                 FROM session_request_logs l
+                 LEFT JOIN sessions s ON l.session_id = s.session_id
+                 WHERE l.source = ?1
+                   AND l.session_id <> ''
+                   AND (s.session_id IS NULL OR s.title = '')",
+            )
+            .map_err(|e| format!("查询缺失标题会话失败: {}", e))?;
+        let rows = stmt
+            .query_map(params![source], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("查询缺失标题会话失败: {}", e))?;
+        let mut set = std::collections::HashSet::new();
+        for r in rows {
+            if let Ok(sid) = r {
+                set.insert(sid);
+            }
+        }
+        Ok(set)
+    }
+
     pub fn save_session(&self, session_id: &str, project_dir: &str, title: &str, source: &str) -> Result<(), String> {
         self.db.execute(
-            "INSERT OR REPLACE INTO sessions (session_id, project_dir, title, source) VALUES (?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO sessions (session_id, project_dir, title, source, updated_at) VALUES (?, ?, ?, ?, strftime('%s','now'))",
             params![session_id, project_dir, title, source],
         ).map_err(|e| format!("保存 session 失败: {}", e))?;
         Ok(())
     }
 
-    /// 事务内写入会话项目归属（扫描器增量入库用）。
-    /// 仅填充缺失的 project_dir，不覆盖已有记录（避免丢失已解析的 title/source）。
+    /// 事务内写入会话项目归属（保留向后兼容入口，内部转发到统一元数据 UPSERT）。
     pub fn save_session_project_on_conn(
         conn: &rusqlite::Connection,
         session_id: &str,
         project_dir: &str,
         source: &str,
     ) -> Result<(), String> {
-        conn.execute(
-            "INSERT INTO sessions (session_id, project_dir, title, source) VALUES (?, ?, '', ?)
-             ON CONFLICT(session_id) DO UPDATE SET
-               project_dir = CASE WHEN sessions.project_dir = '' THEN excluded.project_dir ELSE sessions.project_dir END",
-            params![session_id, project_dir, source],
-        ).map_err(|e| format!("保存 session 项目归属失败: {}", e))?;
-        Ok(())
+        let (db_type, client_type, project_kind) = match source {
+            "DSH" | "dsh" => ("DSH", "dsh", "local_path"),
+            "Proma" | "proma" => ("Proma", "proma", "workspace"),
+            "Kimi" | "kimi" => ("Kimi", "kimi", "local_path"),
+            "PI" | "pi" => ("PI", "pi", "local_path"),
+            other => (other, other, "local_path"),
+        };
+        Self::upsert_session_meta_on_conn(
+            conn,
+            session_id,
+            db_type,
+            client_type,
+            project_dir,
+            project_kind,
+            "",
+            false,
+        )
     }
 
     // ========== 云端定价缓存 ==========
@@ -2071,12 +2167,6 @@ impl AppDbService {
                 value TEXT NOT NULL,
                 updated_at INTEGER DEFAULT (strftime('%s','now'))
             );
-            CREATE TABLE IF NOT EXISTS session_titles (
-                session_id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT '',
-                created_at INTEGER DEFAULT (strftime('%s','now'))
-            );
             CREATE TABLE IF NOT EXISTS pricing_overrides (
                 model_id TEXT NOT NULL,
                 threshold INTEGER NOT NULL DEFAULT 0,
@@ -2139,27 +2229,15 @@ impl AppDbService {
                 session_id TEXT PRIMARY KEY,
                 project_dir TEXT NOT NULL DEFAULT '',
                 title TEXT NOT NULL DEFAULT '',
-                source TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'todo'
-                    CHECK (status IN ('todo','in_progress','done','archived')),
-                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-                updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
-            );
-            CREATE TABLE IF NOT EXISTS task_sessions (
-                task_id INTEGER NOT NULL,
-                session_id TEXT NOT NULL,
                 source TEXT NOT NULL DEFAULT '',
-                project_dir TEXT NOT NULL DEFAULT '',
-                title TEXT NOT NULL DEFAULT '',
-                added_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-                PRIMARY KEY (task_id, session_id, source),
-                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                db_type TEXT NOT NULL DEFAULT '',
+                client_type TEXT NOT NULL DEFAULT '',
+                project_kind TEXT NOT NULL DEFAULT 'none',
+                parent_session_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
             CREATE TABLE IF NOT EXISTS session_request_logs (
                 request_id TEXT PRIMARY KEY,
                 source TEXT NOT NULL DEFAULT '',
@@ -2440,17 +2518,6 @@ mod tests {
     }
 
     #[test]
-    fn test_session_titles() {
-        let db = create_db();
-        assert!(db.get_session_titles(&[]).unwrap().is_empty());
-        db.save_session_title("sess-1", "title-1", "jsonl").unwrap();
-        let titles = db.get_session_titles(&["sess-1".to_string()]).unwrap();
-        assert_eq!(titles.get("sess-1").unwrap().0, "title-1");
-        assert_eq!(titles.get("sess-1").unwrap().1, "jsonl");
-        assert!(titles.get("sess-2").is_none());
-    }
-
-    #[test]
     fn test_cloud_pricing_roundtrip() {
         let db = create_db();
         let data = crate::models::CloudPricingData {
@@ -2527,64 +2594,6 @@ mod tests {
         };
         db.save_cloud_pricing(&data).unwrap();
         assert_eq!(db.get_setting("cloud_pricing_version").unwrap(), "5");
-    }
-
-    #[test]
-    fn test_task_crud_and_sessions() {
-        let db = create_db();
-
-        // 创建
-        let id = db.create_task("重构 Auth", "用 JWT 替换旧 session", "todo").unwrap();
-        assert!(id > 0);
-
-        // 列出
-        let tasks = db.list_tasks().unwrap();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].title, "重构 Auth");
-        assert_eq!(tasks[0].status, "todo");
-
-        // 更新
-        db.update_task(id, "重构 Auth 模块", "改用 JWT", "in_progress").unwrap();
-        let t = db.get_task(id).unwrap().unwrap();
-        assert_eq!(t.title, "重构 Auth 模块");
-        assert_eq!(t.status, "in_progress");
-
-        // 添加会话
-        db.add_task_sessions(
-            id,
-            &[
-                TaskSessionInput {
-                    session_id: "ses-1".into(),
-                    source: "claudecode".into(),
-                    project_dir: "D:/proj".into(),
-                    title: "title-1".into(),
-                },
-                TaskSessionInput {
-                    session_id: "ses-2".into(),
-                    source: "opencode".into(),
-                    project_dir: "D:/proj".into(),
-                    title: "title-2".into(),
-                },
-            ],
-        )
-        .unwrap();
-        let sessions = db.list_task_sessions(id).unwrap();
-        assert_eq!(sessions.len(), 2);
-
-        // 删除 task,session 跟随 CASCADE 清理
-        db.delete_task(id).unwrap();
-        assert!(db.get_task(id).unwrap().is_none());
-        let sessions = db.list_task_sessions(id).unwrap();
-        assert!(sessions.is_empty());
-    }
-
-    #[test]
-    fn test_create_task_validates_input() {
-        let db = create_db();
-        // 空标题应被拒绝
-        assert!(db.create_task("   ", "x", "todo").is_err());
-        // 非法 status 应被拒绝
-        assert!(db.create_task("t", "x", "weird").is_err());
     }
 
     #[test]
@@ -2704,5 +2713,96 @@ mod tests {
             .unwrap();
         assert_eq!(cp_model, "gemini-4-future");
         assert_eq!(chat_model, "gemini-3.8-flash");
+    }
+
+    #[test]
+    fn test_migrate_v19_backfills_sessions_and_drops_legacy_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        // 模拟 v18 老库表结构（sessions 仅 4 列，且存在旧表 session_titles / tasks / task_sessions）
+        conn.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER);
+             CREATE TABLE session_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT);
+             CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);
+             CREATE TABLE task_sessions (task_id INTEGER NOT NULL, session_id TEXT NOT NULL);
+             CREATE TABLE sessions (
+                 session_id TEXT PRIMARY KEY,
+                 project_dir TEXT NOT NULL DEFAULT '',
+                 title TEXT NOT NULL DEFAULT '',
+                 source TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO settings (key, value) VALUES ('schema_version', '18');
+             INSERT INTO sessions (session_id, project_dir, title, source) VALUES
+                 ('s-claude', '/repo/a', '修复登录', 'claudecode'),
+                 ('s-proma', '工作区A', '', 'Proma'),
+                 ('s-dsh', '/repo/b', '', 'DSH'),
+                 ('s-nf', '', '', 'not_found');",
+        )
+        .unwrap();
+
+        let mut db = AppDbService { db: conn };
+        db.migrate_v19().unwrap();
+        assert_eq!(db.get_schema_version(), 19);
+        db.migrate_v20().unwrap();
+        assert_eq!(db.get_schema_version(), 20);
+
+        // 旧表应全部删除
+        for tbl in ["session_titles", "tasks", "task_sessions"] {
+            let exists: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [tbl],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 0, "旧表 {} 应被删除", tbl);
+        }
+
+        let metas = db
+            .get_session_metas(&[
+                "s-claude".into(),
+                "s-proma".into(),
+                "s-dsh".into(),
+                "s-nf".into(),
+            ])
+            .unwrap();
+        assert!(!metas.contains_key("s-nf"), "not_found 占位行应被清除");
+        let claude = metas.get("s-claude").unwrap();
+        assert_eq!(claude.db_type, "CCS");
+        assert_eq!(claude.client_type, "claude");
+        assert_eq!(claude.project_kind, "local_path");
+
+        let proma = metas.get("s-proma").unwrap();
+        assert_eq!(proma.db_type, "Proma");
+        assert_eq!(proma.client_type, "proma");
+        assert_eq!(proma.project_kind, "workspace");
+
+        let dsh = metas.get("s-dsh").unwrap();
+        assert_eq!(dsh.db_type, "DSH");
+        assert_eq!(dsh.client_type, "dsh");
+        assert_eq!(dsh.project_kind, "local_path");
+    }
+
+    #[test]
+    fn test_upsert_session_meta_preserves_existing_fields() {
+        let db = create_db();
+        // 先写入完整 DSH 会话元数据（会话扫描模式）
+        db.upsert_session_meta("s1", "DSH", "dsh", "/repo/dsh", "local_path", "初始标题", false)
+            .unwrap();
+        // 插件模式传空 cwd / 空标题时不得抹掉已有目录和标题
+        db.upsert_session_meta("s1", "DSH", "dsh", "", "none", "", false)
+            .unwrap();
+        let meta = db.get_session_metas(&["s1".into()]).unwrap();
+        let m = meta.get("s1").unwrap();
+        assert_eq!(m.project_dir, "/repo/dsh");
+        assert_eq!(m.project_kind, "local_path");
+        assert_eq!(m.title, "初始标题");
+
+        // overwrite_title = true 允许用新标题覆盖旧标题（如 PI/Proma 重命名）
+        db.upsert_session_meta("s1", "DSH", "dsh", "", "none", "更新后的标题", true)
+            .unwrap();
+        let meta2 = db.get_session_metas(&["s1".into()]).unwrap();
+        assert_eq!(meta2.get("s1").unwrap().title, "更新后的标题");
+        assert_eq!(meta2.get("s1").unwrap().project_dir, "/repo/dsh");
     }
 }

@@ -23,7 +23,9 @@
 //! - time 毫秒 → /1000 转秒
 //! - assistant/chunk 的 usage 是快照,忽略(避免重复计数)
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -53,6 +55,8 @@ pub struct ParsedRow {
     pub created_at: i64,
     /// 项目归属(如 DSH session 事件的 cwd);空串表示无
     pub project: String,
+    /// 会话标题(如 DSH 首条用户消息);空串表示无
+    pub title: String,
     /// 延迟(毫秒);无则 0
     pub latency: i64,
     /// 首字时间(毫秒);无则 0
@@ -97,6 +101,16 @@ struct DshParseState {
     session_id: Option<String>,
     /// 当前会话 cwd(`session` 事件携带)
     cwd: Option<String>,
+    /// 当前会话标题（`session/title` last-wins 覆盖，否则回退 `session.data.title` 或首条用户消息）
+    title: Option<String>,
+    /// 是否已见过显式 `session/title`（用于保证兜底用户消息不会覆盖正式标题）
+    has_explicit_title: bool,
+    /// 父会话 id（仅 `origin` 为 `subagent`/`side` 时记录，普通 fork 保持空）
+    parent_session_id: Option<String>,
+    /// 子代理展示名（来自 `subagent/descriptor`）
+    agent_name: Option<String>,
+    /// 本父会话 `subagent/catalog` 声明的直接子代理列表：(child_id, agent_name)
+    child_catalog: Vec<(String, String)>,
     /// 当前 step 的 turn 编号
     step_turn: i64,
     /// 当前 step 的 step 编号
@@ -107,9 +121,28 @@ struct DshParseState {
     first_chunk_ms: i64,
 }
 
+fn format_dsh_agent_name(name: Option<&str>, label: Option<&str>, origin: Option<&str>) -> String {
+    let n = name.map(str::trim).filter(|s| !s.is_empty());
+    let l = label.map(str::trim).filter(|s| !s.is_empty());
+    match (n, l) {
+        (Some(name), Some(label)) if name != label => format!("{} · {}", name, label),
+        (Some(name), _) => name.to_string(),
+        (None, Some(label)) => label.to_string(),
+        (None, None) => {
+            if origin == Some("side") {
+                "side".to_string()
+            } else {
+                "subagent".to_string()
+            }
+        }
+    }
+}
+
 /// 解析一行 DSH 会话事件。
 ///
-/// - `session` 事件:记录 session id 与 cwd 到 `state`,返回 None
+/// - `session` 事件:记录 session id、cwd 与 subagent/side 的 parentSession 到 `state`,返回 None
+/// - `session/title` 事件:last-wins 更新 `state.title`,返回 None
+/// - `subagent/catalog` / `subagent/descriptor` 事件:记录子代理归属与名称到 `state`,返回 None
 /// - `step/start` 事件:记录该 step 起点时间并重置首字游标,返回 None
 /// - `assistant/chunk` 事件:记录当前 step 首个 chunk 的到达时间(即首字),返回 None
 /// - `assistant/message` 事件:提取 usage + model,并按 `state` 推算耗时与首字,返回 Some(ParsedRow)
@@ -134,8 +167,85 @@ fn parse_dsh_line(line: &str, state: &mut DshParseState) -> Option<ParsedRow> {
             if let Some(cwd) = data.get("cwd").and_then(|c| c.as_str()) {
                 state.cwd = Some(cwd.to_string());
             }
+            // 仅当 origin 为 subagent / side 时记录父会话，普通 fork 保持独立根会话
+            let origin = data.get("origin").and_then(|o| o.as_str());
+            if matches!(origin, Some("subagent") | Some("side")) {
+                if let Some(parent) = data
+                    .get("parentSession")
+                    .and_then(|p| p.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    state.parent_session_id = Some(parent.to_string());
+                }
+                if state.agent_name.is_none() && origin == Some("side") {
+                    state.agent_name = Some("side".to_string());
+                }
+            }
+            if !state.has_explicit_title {
+                if let Some(t) = data.get("title").and_then(|x| x.as_str()) {
+                    let cleaned = clean_dsh_title(t);
+                    if !cleaned.is_empty() {
+                        state.title = Some(cleaned);
+                    }
+                }
+            }
         }
         return None;
+    }
+
+    // DSH 官方标题事件：重命名、自动标题与兜底标题均追加为 session/title，最后一条生效
+    if event_type == "session/title" {
+        if let Some(t) = v.get("data").and_then(|d| d.get("title")).and_then(|x| x.as_str()) {
+            let cleaned = clean_dsh_title(t);
+            if !cleaned.is_empty() {
+                state.title = Some(cleaned);
+                state.has_explicit_title = true;
+            }
+        }
+        return None;
+    }
+
+    // 父会话记录的直接子代理目录：childId / name / label / mode
+    if event_type == "subagent/catalog" {
+        if let Some(data) = v.get("data") {
+            if let Some(child_id) = data
+                .get("childId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let name = data.get("name").and_then(Value::as_str);
+                let label = data.get("label").and_then(Value::as_str);
+                let display = format_dsh_agent_name(name, label, Some("subagent"));
+                state.child_catalog.push((child_id.to_string(), display));
+            }
+        }
+        return None;
+    }
+
+    // 子会话自身的 descriptor（填充 label，不覆盖父 catalog 的 name）
+    if event_type == "subagent/descriptor" {
+        if let Some(data) = v.get("data") {
+            let label = data.get("label").and_then(Value::as_str);
+            if let Some(l) = label.map(str::trim).filter(|s| !s.is_empty()) {
+                state.agent_name = Some(l.to_string());
+            }
+        }
+        return None;
+    }
+
+    // 兜底：若整文件没有 session/title，捕获首条用户消息作为标题
+    if !state.has_explicit_title
+        && state.title.is_none()
+        && matches!(event_type, "user/message" | "user" | "turn/start")
+    {
+        if let Some(text) = extract_dsh_user_text(&v) {
+            let cleaned = clean_dsh_title(&text);
+            if !cleaned.is_empty() {
+                state.title = Some(cleaned);
+            }
+        }
     }
 
     if event_type == "step/start" {
@@ -220,6 +330,7 @@ fn parse_dsh_line(line: &str, state: &mut DshParseState) -> Option<ParsedRow> {
         cache_creation,
         created_at,
         project: state.cwd.clone().unwrap_or_default(),
+        title: state.title.clone().unwrap_or_default(),
         latency,
         first_token_latency,
     })
@@ -353,11 +464,27 @@ pub fn scan_file_incremental(
                     skipped += 1;
                 }
             }
-            // 项目归属入库(仅当解析出 project 且关联到会话)
-            if !msg.project.is_empty() {
+            // 会话元数据入库（项目归属或标题非空时写入，空串不覆盖已有值）
+            if !msg.project.is_empty() || !msg.title.is_empty() {
                 if let Some(sid) = msg.session_id.as_deref() {
                     if !sid.is_empty() {
-                        let _ = AppDbService::save_session_project_on_conn(&tx, sid, &msg.project, source);
+                        let (db_type, client_type, project_kind) = match source {
+                            "DSH" | "dsh" => ("DSH", "dsh", "local_path"),
+                            "Proma" | "proma" => ("Proma", "proma", "workspace"),
+                            "Kimi" | "kimi" => ("Kimi", "kimi", "local_path"),
+                            "PI" | "pi" => ("PI", "pi", "local_path"),
+                            other => (other, other, "local_path"),
+                        };
+                        let _ = AppDbService::upsert_session_meta_on_conn(
+                            &tx,
+                            sid,
+                            db_type,
+                            client_type,
+                            &msg.project,
+                            project_kind,
+                            &msg.title,
+                            false,
+                        );
                     }
                 }
             }
@@ -401,6 +528,7 @@ pub fn scan_dsh_in(app_db: &AppDbService, dsh_dir: &Path) -> Result<DshScanResul
             Ok((imp, skp)) => {
                 imported += imp;
                 skipped += skp;
+                persist_dsh_parse_state_meta(app_db, &state);
             }
             Err(e) => {
                 log::warn!("[DSH-SYNC] 文件处理失败 {}: {}", f.display(), e);
@@ -408,6 +536,13 @@ pub fn scan_dsh_in(app_db: &AppDbService, dsh_dir: &Path) -> Result<DshScanResul
             }
         }
     }
+    // 轻量存量元数据回填：若有历史 DSH 会话已入账但缺标题/cwd/父子归属，扫描文件补齐（不重扫用量行）
+    if let Ok(missing) = app_db.find_sessions_missing_title(DSH_SOURCE) {
+        if !missing.is_empty() {
+            backfill_dsh_session_metadata(app_db, &files, Some(&missing));
+        }
+    }
+
     let total = app_db.get_session_log_count(DSH_SOURCE).unwrap_or(0);
     Ok(DshScanResult {
         files_scanned: files.len() as u32,
@@ -416,6 +551,364 @@ pub fn scan_dsh_in(app_db: &AppDbService, dsh_dir: &Path) -> Result<DshScanResul
         errors,
         total_records: total,
     })
+}
+
+fn clean_dsh_title(raw: &str) -> String {
+    let first_line = raw
+        .trim()
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = cleaned.chars().take(80).collect();
+    if cleaned.chars().count() > 80 {
+        out.push('…');
+    }
+    out
+}
+
+fn extract_dsh_user_text(v: &Value) -> Option<String> {
+    let data = v.get("data").unwrap_or(v);
+    // 兼容 data.content / data.text / data.prompt / data.message.content（字符串或内容块数组）
+    for key in ["content", "text", "prompt"] {
+        if let Some(val) = data.get(key) {
+            if let Some(s) = extract_content_text(val) {
+                return Some(s);
+            }
+        }
+    }
+    if let Some(msg) = data.get("message") {
+        if let Some(val) = msg.get("content") {
+            if let Some(s) = extract_content_text(val) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn extract_content_text(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(arr) => {
+            let joined: String = arr
+                .iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if joined.trim().is_empty() { None } else { Some(joined) }
+        }
+        _ => None,
+    }
+}
+
+/// 将单次解析出的 DSH 会话状态（含 session/title、cwd、subagent 父子关系与 child_catalog）持久化到 sessions 表
+fn persist_dsh_parse_state_meta(app_db: &AppDbService, state: &DshParseState) {
+    let Some(sid) = state.session_id.as_deref().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let cwd = state.cwd.as_deref().unwrap_or("");
+    let title = state.title.as_deref().unwrap_or("");
+    let parent = state.parent_session_id.as_deref().unwrap_or("");
+    let agent = state.agent_name.as_deref().unwrap_or("");
+    let has_self = !cwd.is_empty() || !title.is_empty() || !parent.is_empty() || !agent.is_empty();
+    if !has_self && state.child_catalog.is_empty() {
+        return;
+    }
+
+    let conn = app_db.conn();
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return;
+    };
+    if has_self {
+        let kind = if cwd.is_empty() { "none" } else { "local_path" };
+        let _ = AppDbService::upsert_session_meta_with_parent_on_conn(
+            &tx,
+            sid,
+            DSH_SOURCE,
+            "dsh",
+            cwd,
+            kind,
+            title,
+            parent,
+            agent,
+            state.has_explicit_title,
+        );
+    }
+    for (child_id, child_agent) in &state.child_catalog {
+        if child_id == sid {
+            continue;
+        }
+        let _ = AppDbService::upsert_session_meta_with_parent_on_conn(
+            &tx,
+            child_id,
+            DSH_SOURCE,
+            "dsh",
+            "",
+            "none",
+            "",
+            sid,
+            child_agent,
+            false,
+        );
+    }
+    let _ = tx.commit();
+}
+
+/// 对 DSH 会话文件执行元数据回填（补齐 `session/title`、cwd、subagent 父子关系与 catalog）。
+/// `only_ids = Some(set)` 时仍会保留父会话中的 `subagent/catalog` 写入。
+fn backfill_dsh_session_metadata(
+    app_db: &AppDbService,
+    files: &[PathBuf],
+    only_ids: Option<&std::collections::HashSet<String>>,
+) -> usize {
+    let conn = app_db.conn();
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return 0;
+    };
+    let mut updated = 0usize;
+    for f in files {
+        let Ok(text) = read_log_file(f) else {
+            continue;
+        };
+        let mut state = DshParseState::default();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 快速跳过高频流式 chunk 与正文消息，避免对大文件反序列化无用行
+            if trimmed.contains("\"assistant/chunk\"") || trimmed.contains("\"assistant/message\"") {
+                continue;
+            }
+            let _ = parse_dsh_line(trimmed, &mut state);
+        }
+        let Some(sid) = state.session_id.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let should_write_self = only_ids.map(|set| set.contains(sid)).unwrap_or(true);
+        if should_write_self {
+            let cwd = state.cwd.as_deref().unwrap_or("");
+            let title = state.title.as_deref().unwrap_or("");
+            let parent = state.parent_session_id.as_deref().unwrap_or("");
+            let agent = state.agent_name.as_deref().unwrap_or("");
+            if !cwd.is_empty() || !title.is_empty() || !parent.is_empty() || !agent.is_empty() {
+                let kind = if cwd.is_empty() { "none" } else { "local_path" };
+                let _ = AppDbService::upsert_session_meta_with_parent_on_conn(
+                    &tx,
+                    sid,
+                    DSH_SOURCE,
+                    "dsh",
+                    cwd,
+                    kind,
+                    title,
+                    parent,
+                    agent,
+                    state.has_explicit_title,
+                );
+                updated += 1;
+            }
+        }
+        for (child_id, child_agent) in &state.child_catalog {
+            if child_id == sid {
+                continue;
+            }
+            let _ = AppDbService::upsert_session_meta_with_parent_on_conn(
+                &tx,
+                child_id,
+                DSH_SOURCE,
+                "dsh",
+                "",
+                "none",
+                "",
+                sid,
+                child_agent,
+                false,
+            );
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        let _ = tx.commit();
+    }
+    updated
+}
+
+// ========== 插件 sessions.json 与统一元数据同步 ==========
+
+/// 记录各 `sessions.json` 上次同步时的 (mtime_nanos, len)，未变则跳过
+static DSH_SESSIONS_JSON_STAMPS: Mutex<Option<HashMap<PathBuf, (i64, u64)>>> = Mutex::new(None);
+/// 记录原生 `~/.dsh/sessions` 目录上次元数据回填的最新文件 mtime，未变则跳过
+static DSH_NATIVE_META_STAMPS: Mutex<Option<HashMap<PathBuf, i64>>> = Mutex::new(None);
+
+/// 读取 `dsh-token-usage` 插件维护的 `sessions.json`，同步标题、工作区 cwd 与子代理父子归属到 `pricing.db::sessions`。
+///
+/// 严格对齐 `dsh-token-usage::buildLineageIndex` 口径：
+/// - 仅当 `origin` 为 `"subagent" | "side"` 或 `subagentMode == "external"` 且 `parentSession` 非空时写入 `parent_session_id`；
+/// - 普通分支会话（fork，仅含 `parentSession` 但 `origin` 非 subagent/side）保持独立会话，不折叠进父会话。
+pub(crate) fn sync_dsh_sessions_json(
+    app_db: &AppDbService,
+    json_path: &Path,
+) -> Result<usize, String> {
+    if !json_path.is_file() {
+        return Ok(0);
+    }
+    let text = std::fs::read_to_string(json_path)
+        .map_err(|e| format!("读取 DSH sessions.json 失败: {}", e))?;
+    let root: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("解析 DSH sessions.json 失败: {}", e))?;
+    let Some(map) = root.as_object() else {
+        return Ok(0);
+    };
+    if map.is_empty() {
+        return Ok(0);
+    }
+
+    let conn = app_db.conn();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 DSH sessions.json 同步事务失败: {}", e))?;
+
+    let mut synced = 0usize;
+    for (sid, entry) in map {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if sid.trim().is_empty() {
+            continue;
+        }
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(clean_dsh_title)
+            .unwrap_or_default();
+        let cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let origin = obj.get("origin").and_then(Value::as_str);
+        let subagent_mode = obj.get("subagentMode").and_then(Value::as_str);
+        let raw_parent = obj
+            .get("parentSession")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+
+        // 严格仅归并子代理/旁路会话，普通分支（fork）保持独立
+        let is_subagent_lineage = matches!(origin, Some("subagent") | Some("side"))
+            || subagent_mode == Some("external");
+        let parent_id = if is_subagent_lineage && !raw_parent.is_empty() && raw_parent != sid {
+            raw_parent
+        } else {
+            ""
+        };
+        let agent_name = if !parent_id.is_empty() {
+            let sname = obj.get("subagentName").and_then(Value::as_str);
+            let slabel = obj.get("subagentLabel").and_then(Value::as_str);
+            format_dsh_agent_name(sname, slabel, origin)
+        } else {
+            String::new()
+        };
+
+        if title.is_empty() && cwd.is_empty() && parent_id.is_empty() {
+            continue;
+        }
+        let kind = if cwd.is_empty() { "none" } else { "local_path" };
+        let _ = AppDbService::upsert_session_meta_with_parent_on_conn(
+            &tx,
+            sid,
+            DSH_SOURCE,
+            "dsh",
+            cwd,
+            kind,
+            &title,
+            parent_id,
+            &agent_name,
+            true,
+        );
+        synced += 1;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("提交 DSH sessions.json 同步事务失败: {}", e))?;
+    Ok(synced)
+}
+
+/// 统一同步 DSH 会话元数据（供扫描与会话页查询共用，带 mtime 缓存避免重复 I/O）：
+/// 1. 若插件目录下存在 `sessions.json`，优先同步（覆盖插件模式与混合模式，含原生标题、cwd 与子代理归属）；
+/// 2. 若 `sessions.json` 缺失或仍有缺失元数据的 DSH 会话，兜底回填 `~/.dsh/sessions/` 原生会话日志。
+pub fn sync_dsh_session_metadata(app_db: &AppDbService) -> usize {
+    let mut synced = 0usize;
+    let mut has_plugin_index = false;
+
+    if let Ok(plugin_dir) = resolve_dsh_plugin_dir(app_db) {
+        let json_path = plugin_dir.join("sessions.json");
+        if json_path.is_file() {
+            has_plugin_index = true;
+            if let Ok(meta) = std::fs::metadata(&json_path) {
+                let stamp = (metadata_modified_nanos(&meta), meta.len());
+                let unchanged = DSH_SESSIONS_JSON_STAMPS
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|m| m.get(&json_path).copied()))
+                    .map(|prev| prev == stamp && stamp.0 != 0)
+                    .unwrap_or(false);
+                if !unchanged {
+                    match sync_dsh_sessions_json(app_db, &json_path) {
+                        Ok(n) => {
+                            synced += n;
+                            if let Ok(mut g) = DSH_SESSIONS_JSON_STAMPS.lock() {
+                                g.get_or_insert_with(HashMap::new).insert(json_path, stamp);
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("[DSH-SYNC] 同步 sessions.json 失败: {}", e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 无插件 sessions.json，或还有缺失标题的 DSH 会话时，按目录最新 mtime 缓存补扫 ~/.dsh/sessions
+    let need_native_fallback = !has_plugin_index
+        || app_db
+            .find_sessions_missing_title(DSH_SOURCE)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+    if need_native_fallback {
+        if let Ok(dsh_dir) = crate::utils::get_default_dsh_dir() {
+            if let Some(latest) = latest_session_file_mtime(&dsh_dir) {
+                let stamp = metadata_modified_nanos(&latest);
+                let unchanged = DSH_NATIVE_META_STAMPS
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|m| m.get(&dsh_dir).copied()))
+                    .map(|prev| prev == stamp && stamp != 0)
+                    .unwrap_or(false);
+                if !unchanged {
+                    let files = walk_dsh_session_files(&dsh_dir);
+                    let only_missing = if has_plugin_index {
+                        app_db.find_sessions_missing_title(DSH_SOURCE).ok()
+                    } else {
+                        None
+                    };
+                    synced += backfill_dsh_session_metadata(app_db, &files, only_missing.as_ref());
+                    if let Ok(mut g) = DSH_NATIVE_META_STAMPS.lock() {
+                        g.get_or_insert_with(HashMap::new).insert(dsh_dir, stamp);
+                    }
+                }
+            }
+        }
+    }
+
+    synced
 }
 
 /// 扫描默认 DSH 目录(~/.dsh)并增量入库(会话扫描模式)。
@@ -438,12 +931,14 @@ pub fn set_dsh_use_plugin(app_db: &AppDbService, use_plugin: bool) -> Result<(),
 
 /// 按当前模式扫描 DSH 数据并增量入库(插件数据 / 会话扫描)。
 pub fn scan_dsh_by_mode(app_db: &AppDbService) -> Result<DshScanResult, String> {
-    if dsh_use_plugin(app_db) {
+    let result = if dsh_use_plugin(app_db) {
         let dir = resolve_dsh_plugin_dir(app_db)?;
         crate::services::dsh_plugin_scanner::scan_plugin_in(app_db, &dir)
     } else {
         scan_dsh(app_db)
-    }
+    };
+    sync_dsh_session_metadata(app_db);
+    result
 }
 
 /// 当前模式下 DSH 数据目录是否存在(用于数据源注册判断)。
@@ -894,5 +1389,137 @@ mod tests {
             )
             .unwrap();
         assert_eq!(inverted, 0, "首字大于耗时的记录数应为 0");
+    }
+
+    #[test]
+    fn test_dsh_scanner_extracts_title_and_backfills_missing() {
+        let db = AppDbService::new_in_memory().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions").join("2027-01");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let file = sessions_dir.join("session.jsonl");
+        let lines = [
+            serde_json::json!({"type": "session", "time": 1000, "data": {"id": "dsh-sess-1", "cwd": "/repo/dsh-app"}}).to_string(),
+            serde_json::json!({"type": "user/message", "time": 1100, "data": {"content": "排查构建缓存失效原因\n附带第二行"}}).to_string(),
+            serde_json::json!({"type": "assistant/message", "time": 2000, "data": {"message": {"id": "m1", "model": "claude-sonnet-4"}, "usage": {"inputTokens": 100, "outputTokens": 50, "cacheReadTokens": 0, "cacheWriteTokens": 0}}}).to_string(),
+        ].join("\n");
+        std::fs::write(&file, format!("{}\n", lines)).unwrap();
+
+        let res = scan_dsh_in(&db, temp.path()).unwrap();
+        assert_eq!(res.imported, 1);
+
+        let metas = db.get_session_metas(&["dsh-sess-1".into()]).unwrap();
+        let m = metas.get("dsh-sess-1").expect("应写入 DSH 会话元数据");
+        assert_eq!(m.db_type, "DSH");
+        assert_eq!(m.client_type, "dsh");
+        assert_eq!(m.project_dir, "/repo/dsh-app");
+        assert_eq!(m.project_kind, "local_path");
+        assert_eq!(m.title, "排查构建缓存失效原因");
+
+        // 模拟历史库仅入账用量、无标题记录：清空 title 后再扫（mtime 未变），应由存量回填补齐
+        db.conn()
+            .execute("UPDATE sessions SET title = '' WHERE session_id = 'dsh-sess-1'", [])
+            .unwrap();
+        let res2 = scan_dsh_in(&db, temp.path()).unwrap();
+        assert_eq!(res2.imported, 0);
+        let metas2 = db.get_session_metas(&["dsh-sess-1".into()]).unwrap();
+        assert_eq!(metas2.get("dsh-sess-1").unwrap().title, "排查构建缓存失效原因");
+    }
+
+    #[test]
+    fn test_sync_dsh_sessions_json_distinguishes_subagent_from_ordinary_fork() {
+        let db = AppDbService::new_in_memory().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let json_path = temp.path().join("sessions.json");
+        std::fs::write(
+            &json_path,
+            serde_json::json!({
+                "session-root": {
+                    "title": "大型项目测额度用量",
+                    "cwd": "/Users/demo/deepseek-harness"
+                },
+                "sub-1": {
+                    "cwd": "/Users/demo/deepseek-harness",
+                    "parentSession": "session-root",
+                    "origin": "subagent",
+                    "subagentName": "arch-audit",
+                    "subagentLabel": "架构分层审计",
+                    "subagentMode": "continuable"
+                },
+                "side-1": {
+                    "cwd": "/Users/demo/deepseek-harness",
+                    "parentSession": "session-root",
+                    "origin": "side"
+                },
+                "fork-1": {
+                    "title": "独立分支对话",
+                    "cwd": "/Users/demo/deepseek-harness",
+                    "parentSession": "session-root"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let synced = sync_dsh_sessions_json(&db, &json_path).unwrap();
+        assert_eq!(synced, 4);
+
+        let metas = db
+            .get_session_metas(&[
+                "session-root".into(),
+                "sub-1".into(),
+                "side-1".into(),
+                "fork-1".into(),
+            ])
+            .unwrap();
+
+        let root = metas.get("session-root").unwrap();
+        assert_eq!(root.title, "大型项目测额度用量");
+        assert_eq!(root.project_dir, "/Users/demo/deepseek-harness");
+        assert_eq!(root.project_kind, "local_path");
+        assert!(root.parent_session_id.is_empty());
+
+        let sub1 = metas.get("sub-1").unwrap();
+        assert_eq!(sub1.parent_session_id, "session-root");
+        assert_eq!(sub1.agent_name, "arch-audit · 架构分层审计");
+
+        let side1 = metas.get("side-1").unwrap();
+        assert_eq!(side1.parent_session_id, "session-root");
+        assert_eq!(side1.agent_name, "side");
+
+        let fork1 = metas.get("fork-1").unwrap();
+        assert_eq!(fork1.title, "独立分支对话");
+        assert!(fork1.parent_session_id.is_empty(), "普通 fork 不得折叠进父会话");
+    }
+
+    #[test]
+    fn test_dsh_native_session_events_capture_session_title_and_subagent_catalog() {
+        let db = AppDbService::new_in_memory().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions").join("proj");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let file = sessions_dir.join("session.jsonl");
+        let lines = [
+            serde_json::json!({"type": "session", "time": 1000, "data": {"id": "dsh-parent", "cwd": "/repo/dsh"}}).to_string(),
+            serde_json::json!({"type": "session/title", "time": 1050, "data": {"title": "旧标题"}}).to_string(),
+            serde_json::json!({"type": "session/title", "time": 1080, "data": {"title": "最终自动标题"}}).to_string(),
+            serde_json::json!({"type": "subagent/catalog", "time": 1100, "data": {"childId": "dsh-child-a", "name": "review-pricing", "label": "审查计价改动", "mode": "continuable"}}).to_string(),
+            serde_json::json!({"type": "assistant/message", "time": 2000, "data": {"message": {"id": "m-p1", "model": "deepseek-v4"}, "usage": {"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 0, "cacheWriteTokens": 0}}}).to_string(),
+        ].join("\n");
+        std::fs::write(&file, format!("{}\n", lines)).unwrap();
+
+        let res = scan_dsh_in(&db, temp.path()).unwrap();
+        assert_eq!(res.imported, 1);
+
+        let metas = db
+            .get_session_metas(&["dsh-parent".into(), "dsh-child-a".into()])
+            .unwrap();
+        let p = metas.get("dsh-parent").unwrap();
+        assert_eq!(p.title, "最终自动标题", "session/title 应按 last-wins 覆盖");
+        assert_eq!(p.project_dir, "/repo/dsh");
+
+        let c = metas.get("dsh-child-a").unwrap();
+        assert_eq!(c.parent_session_id, "dsh-parent");
+        assert_eq!(c.agent_name, "review-pricing · 审查计价改动");
     }
 }

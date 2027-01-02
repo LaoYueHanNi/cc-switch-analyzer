@@ -88,6 +88,7 @@ impl PromaDbService {
                     provider_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     request_id: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                     db_type: "Proma".to_string(),
+                    client_hint: String::new(),
                     created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                     input_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -373,10 +374,11 @@ impl DataSource for PromaDbService {
     }
 
     fn capabilities(&self) -> SourceCapabilities {
-        // workspace 项目名映射可得(实勘确认);扫描入库 + 增量
+        // workspace 逻辑项目名映射可得（非磁盘路径）；进入会话分析但不触发终端启动
         SourceCapabilities {
-            session_management: false,
-            project_attribution: true,
+            session_granularity: super::data_source::SessionGranularity::Real,
+            project_kind: super::data_source::ProjectKind::Workspace,
+            fallback_group_by_source: false,
             incremental_scan: true,
         }
     }

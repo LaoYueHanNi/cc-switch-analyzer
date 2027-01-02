@@ -13,6 +13,9 @@ pub struct RawRecord {
     /// 记录所属数据源的 canonical 名（DbType::label），如 "CCS"/"OpenCode"。
     /// 用于供应商一级聚合等按数据源归并的场景；空串表示未标注。
     pub db_type: String,
+    /// 源内子客户端标识（如 CCS 的 `app_type`: "claude" / "codex" / "grokbuild" / "gemini" 等）；
+    /// 非混合网关源留空，会话层按 `db_type` 映射为规范 `client_type`。
+    pub client_hint: String,
     pub created_at: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -463,23 +466,6 @@ pub struct SessionModelCostEntry {
     pub context_tier_costs: Vec<ContextTierCost>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionWithCost {
-    pub session_id: String,
-    pub request_count: i64,
-    pub total_tokens: i64,
-    pub max_context_width: i64,
-    pub start_time: i64,
-    pub end_time: i64,
-    pub cache_hit_rate: f64,
-    pub total_cost: f64,
-    pub duration_sec: i64,
-    pub timestamps: Vec<i64>,
-    pub model_breakdown: Vec<SessionModelCostEntry>,
-    pub sources: Vec<String>,
-}
-
 // ========== 刷新检测结果 ==========
 
 #[derive(Debug, Clone, Serialize)]
@@ -574,99 +560,165 @@ pub struct SourceInfo {
     pub capabilities: crate::services::data_source::SourceCapabilities,
 }
 
-// ========== 会话管理：项目分组（第一屏） ==========
+// ========== 新版会话分析契约（v19） ==========
 
+/// 应用库 `sessions` 表的结构化元数据行
+#[derive(Debug, Clone, Default)]
+pub struct SessionMetaRow {
+    pub session_id: String,
+    pub db_type: String,
+    pub client_type: String,
+    pub project_dir: String,
+    pub project_kind: String,
+    pub title: String,
+    pub parent_session_id: String,
+    pub agent_name: String,
+    pub updated_at: i64,
+}
+
+/// 会话页独立查询参数（不依赖主页 FilterBar 的 provider/model 筛选）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionQueryParams {
+    pub from_epoch: Option<i64>,
+    pub to_epoch: Option<i64>,
+    pub tz_offset: Option<i64>,
+    /// 按规范客户端标识过滤（如 ["claude", "opencode", "dsh"]）；None/空 = 不过滤
+    #[serde(default)]
+    pub client_types: Option<Vec<String>>,
+    /// 搜索关键词（匹配标题 / 项目名 / session_id，大小写不敏感）
+    #[serde(default)]
+    pub search: Option<String>,
+    /// 排序维度："last_active" | "cost" | "tokens" | "requests"
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    /// 沿用设置页的 CCS 会话同步过滤口径
+    #[serde(default)]
+    pub ccs_filter_session_apps: Option<Vec<String>>,
+}
+
+/// 会话列表分页参数（扁平会话流与分组二级列表共用）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListParams {
+    #[serde(flatten)]
+    pub query: SessionQueryParams,
+    /// 指定分组键时仅返回该分组内会话；None/空 = 全部会话流
+    #[serde(default)]
+    pub group_key: Option<String>,
+    /// 1-based 页码，默认 1
+    #[serde(default)]
+    pub page: Option<usize>,
+    /// 每页条数，默认 50，上限 200
+    #[serde(default)]
+    pub page_size: Option<usize>,
+}
+
+/// 当前筛选条件下的汇总指标
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionOverviewStats {
+    pub session_count: i64,
+    pub group_count: i64,
+    pub total_cost: f64,
+    pub total_tokens: i64,
+    pub total_requests: i64,
+}
+
+/// 分组卡片（一级视图）
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProjectGroupStats {
-    pub project_dir: String,
+pub struct SessionGroupCard {
+    /// 稳定分组键：如 "local:/path/to/repo" / "workspace:Proma:ws" / "source:Antigravity" / "unassigned"
+    pub group_key: String,
+    /// "local_path" | "workspace" | "source" | "unassigned"
+    pub group_kind: String,
     pub display_name: String,
+    /// 真实本地路径（仅 local_path 有值，其他为空串）
+    pub project_dir: String,
+    /// 逻辑工作区名或来源说明（副标题展示用）
+    pub subtitle: String,
+    /// 该分组下出现过的客户端类型列表（去重有序）
+    pub client_types: Vec<String>,
     pub session_count: i64,
     pub total_cost: f64,
     pub total_tokens: i64,
+    pub total_requests: i64,
     pub first_at: i64,
     pub last_at: i64,
-    #[serde(default)]
-    pub session_ids: Vec<String>,
-    #[serde(default)]
-    pub source_types: Vec<String>,
+    /// 仅真实本地路径为 true，控制是否展示「打开终端」入口
+    pub can_open_terminal: bool,
 }
 
+/// `query_session_groups` 响应
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProjectSessionDetail {
+pub struct SessionGroupsResponse {
+    pub summary: SessionOverviewStats,
+    /// 当前时间窗内出现过的全部客户端类型（供顶部筛选下拉使用，不受 client_types 自身筛选影响）
+    pub available_clients: Vec<String>,
+    pub groups: Vec<SessionGroupCard>,
+}
+
+/// 会话列表轻量摘要行（分组二级页与扁平会话流共用）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummaryItem {
     pub session_id: String,
+    pub db_type: String,
+    pub client_type: String,
+    pub title: String,
+    pub project_dir: String,
+    /// "local_path" | "workspace" | "none"
+    pub project_kind: String,
+    pub group_key: String,
+    pub group_name: String,
     pub request_count: i64,
     pub total_tokens: i64,
     pub total_cost: f64,
     pub start_time: i64,
     pub end_time: i64,
     pub duration_sec: i64,
+    /// 由后端显式白名单注册表决定（claude / opencode / codex / grokbuild）
+    pub can_resume: bool,
+    /// 归并到该父会话下的子代理会话数（无子代理为 0）
+    pub subagent_count: i64,
+}
+
+/// `query_session_list` 响应
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListResponse {
+    pub summary: SessionOverviewStats,
+    pub available_clients: Vec<String>,
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub items: Vec<SessionSummaryItem>,
+}
+
+/// 归并到父会话下的单个子代理摘要（用于展开详情透视）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSummary {
+    pub session_id: String,
+    pub agent_name: String,
+    pub request_count: i64,
+    pub total_tokens: i64,
+    pub total_cost: f64,
+    pub start_time: i64,
+    pub end_time: i64,
+}
+
+/// `query_session_detail` 响应（点击展开某条会话时懒加载）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionExpandedDetail {
+    pub session_id: String,
     pub max_context_width: i64,
     pub cache_hit_rate: f64,
-    #[serde(default)]
     pub timestamps: Vec<i64>,
-    #[serde(default)]
     pub model_breakdown: Vec<SessionModelCostEntry>,
-    pub title: Option<String>,
-    pub project_dir: Option<String>,
-    pub source_path: Option<String>,
-    pub source_type: Option<String>,
-}
-
-// ========== 任务(Task) ==========
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Task {
-    pub id: i64,
-    pub title: String,
-    pub description: String,
-    pub status: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskSession {
-    pub task_id: i64,
-    pub session_id: String,
-    pub source: String,
-    pub project_dir: String,
-    pub title: String,
-    pub added_at: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskSessionInput {
-    pub session_id: String,
-    pub source: String,
     #[serde(default)]
-    pub project_dir: String,
-    #[serde(default)]
-    pub title: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskWithStats {
-    #[serde(flatten)]
-    pub task: Task,
-    pub session_count: i64,
-    pub total_tokens: i64,
-    pub total_cost: f64,
-    pub sessions: Vec<TaskSession>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskDetail {
-    #[serde(flatten)]
-    pub task: Task,
-    pub session_count: i64,
-    pub total_tokens: i64,
-    pub total_cost: f64,
-    pub sessions: Vec<TaskSession>,
+    pub subagents: Vec<SubagentSummary>,
 }

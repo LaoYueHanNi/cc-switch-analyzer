@@ -170,6 +170,7 @@ pub fn parse_magpie_line(line: &[u8]) -> Option<ParsedRow> {
         cache_creation,
         created_at,
         project: String::new(),
+        title: String::new(),
         latency: json_int(value.get("ms")),
         first_token_latency: json_int(value.get("ttft_ms")),
     })

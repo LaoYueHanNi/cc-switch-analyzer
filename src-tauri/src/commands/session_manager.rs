@@ -3,8 +3,6 @@ use serde::Serialize;
 use std::fs;
 use std::path::Path;
 
-use crate::services::session_title::{claude_projects_dir, find_jsonl_path};
-
 // ========== macOS 终端辅助函数 ==========
 
 /// 转义 AppleScript 双引号字符串中的特殊字符（\ 和 "）
@@ -308,31 +306,6 @@ pub fn resume_opencode_session(session_id: String, project_dir: Option<String>) 
     }
 
     Ok(())
-}
-
-#[tauri::command]
-pub fn delete_claude_session(session_id: String) -> Result<bool, String> {
-    let source_path = find_jsonl_path(&session_id)
-        .ok_or_else(|| format!("未找到会话 {} 的 JSONL 文件", session_id))?;
-    let path = Path::new(&source_path);
-    let root = claude_projects_dir();
-
-    let canonical_root = fs::canonicalize(&root).map_err(|e| format!("无法解析根目录: {e}"))?;
-    let canonical_source = fs::canonicalize(path).map_err(|e| format!("无法解析会话路径: {e}"))?;
-    if !canonical_source.starts_with(&canonical_root) {
-        return Err("会话文件不在允许的目录范围内".to_string());
-    }
-
-    // 删除旁挂目录
-    if let Some(stem) = path.file_stem() {
-        let sibling = path.parent().unwrap_or(Path::new(".")).join(stem);
-        if sibling.exists() && sibling.is_dir() {
-            fs::remove_dir_all(&sibling).map_err(|e| format!("删除旁挂目录失败: {e}"))?;
-        }
-    }
-
-    fs::remove_file(path).map_err(|e| format!("删除会话文件失败: {e}"))?;
-    Ok(true)
 }
 
 fn validate_session_id(id: &str) -> Result<(), String> {

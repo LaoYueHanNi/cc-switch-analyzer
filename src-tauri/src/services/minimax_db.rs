@@ -87,6 +87,7 @@ impl MinimaxDbService {
                     provider_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     request_id: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                     db_type: "MiniMax".to_string(),
+                    client_hint: String::new(),
                     created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                     input_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -372,10 +373,11 @@ impl DataSource for MinimaxDbService {
     }
 
     fn capabilities(&self) -> SourceCapabilities {
-        // manifest.json 无项目字段（实勘确认），仅支持扫描入库
+        // 无项目字段，按源独立成组展示
         SourceCapabilities {
-            session_management: false,
-            project_attribution: false,
+            session_granularity: super::data_source::SessionGranularity::Real,
+            project_kind: super::data_source::ProjectKind::None,
+            fallback_group_by_source: true,
             incremental_scan: true,
         }
     }

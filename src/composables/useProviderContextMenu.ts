@@ -26,7 +26,7 @@ function menuPositionFromElement(el: HTMLElement): { x: number; y: number } {
 }
 
 // 供应商右键菜单：定位、显隐状态与"获取可用供应商列表"逻辑
-// 用于 SessionAnalysis / TaskDetail / Task 三处会话视图，配合 ProviderContextMenu.vue 使用
+// 用于 SessionAnalysis 会话视图，配合 ProviderContextMenu.vue 使用
 export function useProviderContextMenu(logTag: string) {
   const menu = reactive({
     show: false,

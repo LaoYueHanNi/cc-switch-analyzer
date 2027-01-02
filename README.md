@@ -24,15 +24,15 @@
 - **CSV 预览与 Hook 运维**：分页预览、按模型筛选、查看过滤原因；支持 Hook 日志备份、归整压缩和异常预警。
 - **聚合用量计价**：Cursor 聚合记录使用基础定价与分时规则，避免把聚合 Token 误判为单次请求的高上下文档位。
 
-### 会话与任务
+### 会话分析
 
-- **会话分析**：按项目查看会话统计、热力图和模型分解；支持会话管理的数据源会补充标题与项目路径。
+- **多源统一复盘**：纳入 CCS（按 Claude Code / Codex / Grok Build 等真实客户端拆分）、OpenCode、Kimi、PI、DSH、Proma、Antigravity、ZCode、MiniMax 全部 9 个真实会话源；Cursor（按日聚合）与纯网关源 AIProxy / Magpie 不混入会话页。
+- **独立筛选与双视图**：会话页自带独立快捷时间窗（默认近 7 天）、工具筛选、搜索与排序；支持「按分组」（自动区分本地项目、工作区与应用分组、未归属）与「全部会话」分页列表一键切换，点击展开单条会话按需懒加载上下文、缓存命中率、活动密度图与模型分解。
 - **Codex / Grok 元数据**：辅助识别真实会话、标题和工作目录；Grok 本地文件用于元数据补充，用量来自已接入的用量源。
-- **终端启动与恢复**：Windows / macOS 支持 Claude Code、OpenCode、Codex、Grok Build；Claude 可选择 CC-Switch 供应商配置启动。
-- **任务 Tab**：跨目录、跨 agent 聚合会话，并按分屏规则打开支持恢复的会话。
-- **Kimi / PI 会话**：导入 Kimi CLI / Code / Work、pi / oh-my-pi 的会话信息，包含 OMP 桌面版 profiles。
+- **终端启动与恢复**：Windows / macOS 对本地项目卡收敛提供「打开终端」入口，并对白名单 CLI（Claude Code、OpenCode、Codex、Grok Build）提供一键会话恢复（Claude 支持右键选择 CC-Switch 供应商配置）；其余工具提供只读复盘与复制 Session ID。
+- **Kimi / PI / DSH / Proma / Antigravity 会话**：自动导入 Kimi、pi / oh-my-pi（含 OMP profiles）、Proma 工作区索引、DSH（同时支持插件 `sessions.json` 与原生会话日志的标题、`cwd` 及子代理/旁路会话归并，普通分支保持独立）以及 Antigravity（只读 `conversation_summaries.db` 同步标题、项目路径与子代理/swarm worker 归并），展开父会话可查看各子代理独立消耗。
 
-各数据源的会话、项目归属能力不同；能统计用量不代表支持一键恢复该终端。
+各数据源的项目归属与终端恢复能力不同；能统计会话用量不代表支持一键恢复该终端。
 
 ### 定价系统
 
@@ -90,7 +90,7 @@ Grok 会话标题和项目路径从 `$GROK_HOME` 或 `~/.grok/{sessions,archived
 
 **模型名展示口径**：各源按原始名落库；主页模型分布、趋势与实时请求列表在展示和算费时按定价表归一化——网关路由名（如 magpie 的 `auto/GLM-5.3`、`zcode/GLM-5.3-Flash`）自动归并到真实模型并合并计费，会话明细保留原始名，模型筛选按原始名精确过滤。
 
-**数据保护**：绝不修改 CC-Switch、OpenCode、AI-Proxy、ZCode、MiniMax 等外部数据库。应用自有库 `~/.cc-switch-analyzer/pricing.db` 保存定价、设置、任务与扫描型源的派生数据；Cursor 缓存按账号隔离。
+**数据保护**：绝不修改 CC-Switch、OpenCode、AI-Proxy、ZCode、MiniMax 等外部数据库。应用自有库 `~/.cc-switch-analyzer/pricing.db` 保存定价、设置、会话元数据与扫描型源的派生数据；Cursor 缓存按账号隔离。
 
 ## 安装与构建
 
@@ -159,7 +159,7 @@ Pop-Location
 ```text
 src/
   components/             # common、charts、layout/settings、model、pricing 等
-  views/                  # 模型、供应商、趋势、会话、实时、定价、任务
+  views/                  # 模型、供应商、趋势、会话、实时、定价
   stores/                 # Pinia 状态管理
   platform/               # Tauri IPC 适配器与契约类型
   composables/            # 加载、定价、会话、轮询与 Token 输入逻辑

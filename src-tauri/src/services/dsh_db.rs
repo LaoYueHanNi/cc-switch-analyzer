@@ -87,6 +87,7 @@ impl DshDbService {
                     provider_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     request_id: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                     db_type: "DSH".to_string(),
+                    client_hint: String::new(),
                     created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                     input_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -373,10 +374,15 @@ impl DataSource for DshDbService {
 
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities {
-            session_management: false,
-            project_attribution: true,
+            session_granularity: super::data_source::SessionGranularity::Real,
+            project_kind: super::data_source::ProjectKind::LocalPath,
+            fallback_group_by_source: true,
             incremental_scan: true,
         }
+    }
+
+    fn sync_session_metadata(&self, app_db: &crate::services::app_db::AppDbService) {
+        crate::services::dsh_scanner::sync_dsh_session_metadata(app_db);
     }
 }
 

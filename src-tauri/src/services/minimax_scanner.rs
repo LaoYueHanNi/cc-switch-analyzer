@@ -199,6 +199,7 @@ fn parse_minimax_jsonl_line(line: &str, session_id: Option<&str>) -> Option<Pars
         cache_creation,
         created_at,
         project: String::new(),
+        title: String::new(),
         latency: 0,
         first_token_latency: 0,
     })

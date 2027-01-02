@@ -197,6 +197,7 @@ pub fn parse_pi_entry(line: &str, line_number: i64, file_stem: &str) -> Option<P
         cache_creation,
         created_at: ms_to_secs(ts_ms),
         project: String::new(),
+        title: String::new(),
         latency: duration_ms,
         first_token_latency: ttft_ms,
     })
@@ -442,29 +443,18 @@ fn scan_pi_file_incremental(app_db: &AppDbService, path: &Path) -> Result<(u32, 
         }
     }
 
-    // 会话项目归属与标题入库
+    // 会话项目归属与标题入库（OMP 标题可原地重写更新，overwrite_title = true）
     if !session_id.is_empty() {
-        let _ = tx.execute(
-            "INSERT INTO sessions (session_id, project_dir, title, source)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(session_id) DO UPDATE SET
-               project_dir = CASE WHEN sessions.project_dir = '' THEN excluded.project_dir ELSE sessions.project_dir END,
-               title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE sessions.title END",
-            rusqlite::params![
-                session_id,
-                project_dir,
-                title,
-                PI_SOURCE,
-            ],
+        let _ = AppDbService::upsert_session_meta_on_conn(
+            &tx,
+            &session_id,
+            PI_SOURCE,
+            "pi",
+            &project_dir,
+            "local_path",
+            &title,
+            true,
         );
-
-        if !title.is_empty() {
-            let _ = tx.execute(
-                "INSERT OR REPLACE INTO session_titles (session_id, title, source, created_at)
-                 VALUES (?1, ?2, ?3, strftime('%s','now'))",
-                rusqlite::params![session_id, title, PI_SOURCE],
-            );
-        }
     }
 
     // PI 无行号游标（整文件重读），行号字段仅保留表结构兼容，恒写 0
@@ -646,20 +636,8 @@ mod tests {
             .unwrap()
     }
 
-    /// 读取 session_titles 缓存的标题
-    fn cached_session_title(app_db: &AppDbService, session_id: &str) -> String {
-        app_db
-            .conn()
-            .query_row(
-                "SELECT title FROM session_titles WHERE session_id = ?1",
-                rusqlite::params![session_id],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
     /// OMP 原地重写 title 槽（等宽 pad）+ 追加 title_change 后重扫：
-    /// 标题必须续写回 sessions / session_titles，新增 entry 必须入账且不重复计旧行
+    /// 标题必须续写回 sessions，新增 entry 必须入账且不重复计旧行
     #[test]
     fn test_rescan_after_rewrite_updates_title() {
         let app_db = AppDbService::new_in_memory().unwrap();
@@ -709,7 +687,6 @@ mod tests {
         assert_eq!(r2.imported, 1, "仅新增 entry 应入账");
         assert_eq!(r2.total_records, 2);
         assert_eq!(sessions_title(&app_db, session_id), "查看PR评论");
-        assert_eq!(cached_session_title(&app_db, session_id), "查看PR评论");
     }
 
     /// 写入中的半行 JSON 被跳过、补齐后必须重新入账（行号游标已废除的回归点）

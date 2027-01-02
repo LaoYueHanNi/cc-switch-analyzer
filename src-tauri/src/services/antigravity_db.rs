@@ -88,6 +88,7 @@ impl AntigravityDbService {
                     provider_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     request_id: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                     db_type: PROVIDER_ID.to_string(),
+                    client_hint: String::new(),
                     created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                     input_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -373,11 +374,18 @@ impl DataSource for AntigravityDbService {
     }
 
     fn capabilities(&self) -> SourceCapabilities {
+        // conversation_summaries.db 提供本地 workspace_uris、原生标题与父子代理归属；
+        // 无工作区的全局对话允许回退到「Antigravity」应用分组卡。
         SourceCapabilities {
-            session_management: false,
-            project_attribution: false,
+            session_granularity: super::data_source::SessionGranularity::Real,
+            project_kind: super::data_source::ProjectKind::LocalPath,
+            fallback_group_by_source: true,
             incremental_scan: true,
         }
+    }
+
+    fn sync_session_metadata(&self, app_db: &crate::services::app_db::AppDbService) {
+        crate::services::antigravity_scanner::sync_antigravity_session_metadata(app_db);
     }
 }
 

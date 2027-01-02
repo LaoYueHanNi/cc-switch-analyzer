@@ -606,6 +606,7 @@ mod tests {
             provider_id: provider_id.to_string(),
             request_id: String::new(),
             db_type: String::new(),
+            client_hint: String::new(),
             created_at,
             input_tokens: input,
             output_tokens: output,

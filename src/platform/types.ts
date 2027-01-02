@@ -1,41 +1,102 @@
 import type { SummaryData, ModelBreakdown, ProviderBreakdown, RealtimeBucket, RealtimeRequestLog, DailyTrendRow } from '@/types/database'
-import type { PrecomputeQueryResult, SessionWithCost, SessionModelCostEntry } from '@/types/common'
+import type { PrecomputeQueryResult, SessionModelCostEntry } from '@/types/common'
 import type { PricingData, PricingFamily } from '@/types/pricing'
-import type { TaskSessionInput, TaskWithStats, TaskDetail } from '@/types/task'
 
-export interface OpenTaskSessionsResult {
-  spawned: number
-  total: number
+export type SessionGranularity = 'real' | 'none'
+export type ProjectKind = 'local_path' | 'workspace' | 'none'
+export type SessionGroupKind = 'local_path' | 'workspace' | 'source' | 'unassigned'
+export type SessionSortBy = 'last_active' | 'cost' | 'tokens' | 'requests'
+
+export interface SessionQueryParams {
+  fromDate: Date | null
+  toDate: Date | null
+  clientTypes?: string[]
+  search?: string
+  sortBy?: SessionSortBy
+  ccsFilterSessionApps?: string[]
 }
 
-export interface ProjectGroupStats {
-  projectDir: string
+export interface SessionListParams extends SessionQueryParams {
+  groupKey?: string | null
+  page?: number
+  pageSize?: number
+}
+
+export interface SessionOverviewStats {
+  sessionCount: number
+  groupCount: number
+  totalCost: number
+  totalTokens: number
+  totalRequests: number
+}
+
+export interface SessionGroupCard {
+  groupKey: string
+  groupKind: SessionGroupKind
   displayName: string
+  projectDir: string
+  subtitle: string
+  clientTypes: string[]
   sessionCount: number
   totalCost: number
   totalTokens: number
+  totalRequests: number
   firstAt: number
   lastAt: number
-  sessionIds: string[]
-  sourceTypes?: string[]
+  canOpenTerminal: boolean
 }
 
-export interface ProjectSessionDetail {
+export interface SessionGroupsResponse {
+  summary: SessionOverviewStats
+  availableClients: string[]
+  groups: SessionGroupCard[]
+}
+
+export interface SessionSummaryItem {
   sessionId: string
+  dbType: string
+  clientType: string
+  title: string
+  projectDir: string
+  projectKind: ProjectKind
+  groupKey: string
+  groupName: string
   requestCount: number
   totalTokens: number
   totalCost: number
   startTime: number
   endTime: number
   durationSec: number
+  canResume: boolean
+  subagentCount: number
+}
+
+export interface SessionListResponse {
+  summary: SessionOverviewStats
+  availableClients: string[]
+  total: number
+  page: number
+  pageSize: number
+  items: SessionSummaryItem[]
+}
+
+export interface SubagentSummary {
+  sessionId: string
+  agentName: string
+  requestCount: number
+  totalTokens: number
+  totalCost: number
+  startTime: number
+  endTime: number
+}
+
+export interface SessionExpandedDetail {
+  sessionId: string
   maxContextWidth: number
   cacheHitRate: number
   timestamps: number[]
   modelBreakdown: SessionModelCostEntry[]
-  title?: string
-  projectDir?: string
-  sourcePath?: string
-  sourceType?: string
+  subagents: SubagentSummary[]
 }
 
 export interface DbResult {
@@ -47,8 +108,9 @@ export interface DbResult {
 }
 
 export interface SourceCapabilities {
-  sessionManagement: boolean
-  projectAttribution: boolean
+  sessionGranularity: SessionGranularity
+  projectKind: ProjectKind
+  fallbackGroupBySource: boolean
   incrementalScan: boolean
 }
 
@@ -368,7 +430,6 @@ export interface PlatformAdapter {
   queryHourlyTrend(params: FilterParams): Promise<DailyTrendRow[]>
   queryRealtime(): Promise<RealtimeBucket[]>
   queryRealtimeLogs(since?: number): Promise<RealtimeLogsPage>
-  querySessionsWithCost(params: FilterParams, project?: string): Promise<{ sessions: SessionWithCost[]; availableProjects: string[] }>
   // 定价
   getAllPricing(): Promise<PricingData[]>
   getPricingFamilies(): Promise<PricingFamily[]>
@@ -389,14 +450,13 @@ export interface PlatformAdapter {
   // 用户别名
   addUserAlias(modelId: string, alias: string): Promise<void>
   removeUserAlias(modelId: string, alias: string): Promise<void>
-  getSessionTitles(sessionIds: string[]): Promise<Record<string, { title: string; project: string; source?: string }>>
-  // 会话管理
-  querySessionProjectGroups(params: FilterParams): Promise<ProjectGroupStats[]>
-  queryProjectSessionDetails(params: FilterParams, sessionIds: string[]): Promise<ProjectSessionDetail[]>
+  // 会话分析与终端恢复
+  querySessionGroups(params: SessionQueryParams): Promise<SessionGroupsResponse>
+  querySessionList(params: SessionListParams): Promise<SessionListResponse>
+  querySessionDetail(params: SessionQueryParams, sessionId: string): Promise<SessionExpandedDetail>
   openClaudeTerminal(projectDir: string): Promise<void>
   openOpenCodeTerminal(projectDir: string): Promise<void>
   resumeClaudeSession(sessionId: string, projectDir?: string): Promise<void>
-  deleteClaudeSession(sessionId: string): Promise<boolean>
   getCcswitchProviders(dbPath: string): Promise<{ id: string; name: string; hasEnv: boolean }[]>
   openClaudeTerminalWithProvider(projectDir: string, providerId: string, dbPath: string): Promise<void>
   resumeClaudeSessionWithProvider(sessionId: string, providerId: string, dbPath: string, projectDir?: string): Promise<void>
@@ -458,16 +518,6 @@ export interface PlatformAdapter {
   /** 立即切换：进入（销毁窗口）或退出（重建窗口），返回切换后是否在后台 */
   toggleHeadlessMode(): Promise<boolean>
   consumePendingUpdate(): Promise<boolean>
-  // 任务管理
-  listTasks(): Promise<TaskWithStats[]>
-  getTaskDetail(taskId: number): Promise<TaskDetail>
-  createTask(title: string, description: string, status: string): Promise<number>
-  updateTask(taskId: number, title: string, description: string, status: string): Promise<void>
-  deleteTask(taskId: number): Promise<void>
-  addSessionsToTask(taskId: number, sessions: TaskSessionInput[]): Promise<void>
-  getTaskSessionDetail(taskId: number, sessionId: string): Promise<ProjectSessionDetail>
-  openTaskAgent(agentSource: string, projectDir: string, providerId?: string, dbPath?: string): Promise<void>
-  openTaskSessions(taskId: number): Promise<OpenTaskSessionsResult>
   // 更新
   checkForUpdate(proxy?: string): Promise<UpdateInfo | null>
   downloadAndInstall(onProgress?: (downloaded: number) => void, proxy?: string): Promise<void>

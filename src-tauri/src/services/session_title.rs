@@ -2,47 +2,25 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-// ========== 可扩展的标题解析接口 ==========
-
-/// 标题解析接口，不同来源可以实现此 trait
-pub trait TitleProvider: Send + Sync {
-    /// 批量获取会话标题。返回能解析的 session_id -> (title, project)
-    fn get_titles(&self, session_ids: &[String]) -> HashMap<String, (String, String)>;
-}
-
-/// 从 Claude 本地 JSONL 文件提取标题
-pub struct ClaudeJsonlTitleProvider;
-
-impl TitleProvider for ClaudeJsonlTitleProvider {
-    fn get_titles(&self, session_ids: &[String]) -> HashMap<String, (String, String)> {
-        let mut result = HashMap::new();
-        for id in session_ids {
-            if let Some((title, project)) = generate_title(id) {
-                result.insert(id.clone(), (title, project));
-            }
-        }
-        result
-    }
-}
+use crate::models::SessionMetaRow;
+use crate::services::app_db::AppDbService;
+use crate::services::data_source::{DbType, SourceEntry};
 
 // ========== Claude JSONL 文件解析 ==========
 
 pub fn claude_projects_dir() -> PathBuf {
-    dirs::home_dir().expect("无法获取 HOME 目录").join(".claude").join("projects")
-}
-
-pub fn short_session(session_id: &str) -> String {
-    if session_id.starts_with("ses_") {
-        session_id[..8.min(session_id.len())].to_string()
-    } else {
-        session_id.split('-').next().unwrap_or(&session_id[..8.min(session_id.len())]).to_string()
-    }
+    dirs::home_dir()
+        .expect("无法获取 HOME 目录")
+        .join(".claude")
+        .join("projects")
 }
 
 /// 返回 jsonl 路径
 fn find_jsonl(session_id: &str) -> Option<PathBuf> {
     let dir = claude_projects_dir();
-    if !dir.exists() { return None; }
+    if !dir.exists() {
+        return None;
+    }
     let target = format!("{}.jsonl", session_id);
     for entry in fs::read_dir(&dir).ok()? {
         let entry = entry.ok()?;
@@ -54,30 +32,6 @@ fn find_jsonl(session_id: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// 一次遍历目录，批量匹配多个 session_id 的 jsonl 路径
-pub fn find_jsonl_batch(session_ids: &[String]) -> HashMap<String, String> {
-    let mut result = HashMap::new();
-    let dir = claude_projects_dir();
-    if !dir.exists() { return result; }
-    let remaining: std::collections::HashSet<String> = session_ids.iter().cloned().collect();
-
-    for entry in fs::read_dir(&dir).ok().into_iter().flatten() {
-        let entry = match entry { Ok(e) => e, Err(_) => continue };
-        if !entry.path().is_dir() { continue; }
-        for file_entry in fs::read_dir(entry.path()).ok().into_iter().flatten() {
-            let file_entry = match file_entry { Ok(e) => e, Err(_) => continue };
-            let path = file_entry.path();
-            if path.extension().map_or(true, |e| e != "jsonl") { continue; }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if remaining.contains(stem) {
-                    result.insert(stem.to_string(), path.to_string_lossy().to_string());
-                }
-            }
-        }
-    }
-    result
 }
 
 /// 一次遍历 JSONL 提取：cwd、ai-title、第一条 user message
@@ -94,8 +48,13 @@ fn extract_session_metadata(path: &PathBuf) -> (Option<String>, Option<String>, 
     let mut user_message: Option<String> = None;
 
     for line in reader.lines() {
-        let line = match line { Ok(l) => l, Err(_) => continue };
-        if cwd.is_some() && ai_title.is_some() && user_message.is_some() { break; }
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        if cwd.is_some() && ai_title.is_some() && user_message.is_some() {
+            break;
+        }
         let obj: serde_json::Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
@@ -104,7 +63,9 @@ fn extract_session_metadata(path: &PathBuf) -> (Option<String>, Option<String>, 
         if cwd.is_none() {
             if let Some(v) = obj.get("cwd").and_then(|v| v.as_str()) {
                 let v = v.trim().to_string();
-                if !v.is_empty() { cwd = Some(v); }
+                if !v.is_empty() {
+                    cwd = Some(v);
+                }
             }
         }
 
@@ -112,7 +73,9 @@ fn extract_session_metadata(path: &PathBuf) -> (Option<String>, Option<String>, 
         if ai_title.is_none() && typ == Some("ai-title") {
             if let Some(v) = obj.get("aiTitle").and_then(|v| v.as_str()) {
                 let v = v.trim().to_string();
-                if !v.is_empty() { ai_title = Some(v); }
+                if !v.is_empty() {
+                    ai_title = Some(v);
+                }
             }
         }
 
@@ -131,22 +94,35 @@ fn extract_text(content: &serde_json::Value) -> Option<String> {
     match content {
         serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
         serde_json::Value::Array(arr) => {
-            let text: String = arr.iter()
+            let text: String = arr
+                .iter()
                 .filter_map(|b| {
                     if b.get("type").and_then(|v| v.as_str()) == Some("text") {
                         b.get("text").and_then(|v| v.as_str()).map(String::from)
-                    } else { None }
+                    } else {
+                        None
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            if text.trim().is_empty() { None } else { Some(text) }
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
         }
         _ => None,
     }
 }
 
 pub fn clean_title(text: &str) -> String {
-    text.trim().trim_start_matches('/').split('\n').next().unwrap_or("").trim().to_string()
+    text.trim()
+        .trim_start_matches('/')
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 /// 返回 (标题, cwd 工作目录)
@@ -158,87 +134,154 @@ pub fn generate_title(session_id: &str) -> Option<(String, String)> {
     Some((title, cwd.unwrap_or_default()))
 }
 
-/// 通过 sessionId 批量获取项目目录和标题。
-/// 流程: sessions 表 → provider（OpenCode: session.directory）→ JSONL 兜底 → 写回 sessions 表
-/// 返回 (project_dir_map, title_map)
-pub fn resolve_session_projects(
-    session_ids: &[String],
-    app_db: &crate::services::app_db::AppDbService,
-    data_sources: &[crate::services::data_source::SourceEntry],
-) -> Result<(HashMap<String, String>, HashMap<String, String>), String> {
-    let mut project_map: HashMap<String, String> = HashMap::new();
-    let mut title_map: HashMap<String, String> = HashMap::new();
-
-    // 1. 查 sessions 表（not_found 视为未命中，允许新 TitleProvider 如 grokbuild 补齐）
-    let cached = app_db.get_sessions(session_ids)?;
-    for (sid, (project_dir, title, source)) in &cached {
-        if source == "not_found" {
-            continue;
-        }
-        if !title.is_empty() { title_map.insert(sid.clone(), title.clone()); }
-        if !project_dir.is_empty() { project_map.insert(sid.clone(), project_dir.clone()); }
+/// 将数据源名 + 源内 client_hint 规范化为统一的客户端标识。
+pub fn canonical_client_type(db_type: &str, client_hint: &str) -> String {
+    let hint = client_hint.trim().to_ascii_lowercase();
+    if db_type == "CCS" {
+        return match hint.as_str() {
+            "claude" | "claudecode" | "claude_code" | "claude-code" => "claude".to_string(),
+            "codex" => "codex".to_string(),
+            "grokbuild" | "grok" | "grok-build" => "grokbuild".to_string(),
+            "opencode" => "opencode".to_string(),
+            "gemini" | "gemini-cli" | "geminicli" => "gemini".to_string(),
+            "mcode" => "mcode".to_string(),
+            "hermes" => "hermes".to_string(),
+            "" => String::new(),
+            other => other.to_string(),
+        };
     }
 
-    let uncached: Vec<String> = session_ids.iter()
-        .filter(|id| {
-            match cached.get(*id) {
-                None => true,
-                Some((_, _, source)) if source == "not_found" => true,
-                Some(_) => false,
+    match db_type {
+        "OpenCode" => "opencode".to_string(),
+        "Kimi" => "kimi".to_string(),
+        "PI" => "pi".to_string(),
+        "DSH" => "dsh".to_string(),
+        "Proma" => "proma".to_string(),
+        "Antigravity" => "antigravity".to_string(),
+        "ZCode" => "zcode".to_string(),
+        "MiniMax" => "minimax".to_string(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// 待解析会话的身份上下文（来自中心去重管道记录）
+pub struct SessionResolveHint {
+    pub db_type: String,
+    pub client_hint: String,
+}
+
+/// 按 `(db_type, client_hint)` 精准补齐会话元数据并持久化到 `sessions` 表。
+///
+/// - 扫描型源（Kimi / PI / DSH / Proma / Antigravity / ZCode / MiniMax）的元数据已在扫描阶段入库，
+///   此处仅直接读取 `sessions` 表，不再跨源扫盘。
+/// - `OpenCode` 缺失项仅查询 OpenCode 数据源库。
+/// - `CCS` 缺失项按 `client_hint` 精准分发到对应客户端解析器（`claude` / `codex` / `grokbuild`）；
+///   仅在旧版 CCS 库缺失 `app_type`（`client_hint` 为空）时才退回 Grok → Codex → Claude 顺序兜底。
+pub fn resolve_sessions_metadata(
+    hints: &HashMap<String, SessionResolveHint>,
+    app_db: &AppDbService,
+    data_sources: &[SourceEntry],
+) -> Result<HashMap<String, SessionMetaRow>, String> {
+    let all_ids: Vec<String> = hints.keys().cloned().collect();
+    if all_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut metas = app_db.get_session_metas(&all_ids)?;
+
+    // 收集需要外部解析的 session_id，按目标解析器分组
+    let mut opencode_ids: Vec<String> = Vec::new();
+    let mut claude_ids: Vec<String> = Vec::new();
+    let mut codex_ids: Vec<String> = Vec::new();
+    let mut grok_ids: Vec<String> = Vec::new();
+    let mut ccs_unknown_ids: Vec<String> = Vec::new();
+
+    for (sid, hint) in hints {
+        let existing = metas.get(sid);
+        let has_complete = existing
+            .map(|m| !m.title.is_empty() && !m.project_dir.is_empty())
+            .unwrap_or(false);
+        if has_complete {
+            continue;
+        }
+
+        match hint.db_type.as_str() {
+            "OpenCode" => opencode_ids.push(sid.clone()),
+            "CCS" => match canonical_client_type("CCS", &hint.client_hint).as_str() {
+                "claude" => claude_ids.push(sid.clone()),
+                "codex" => codex_ids.push(sid.clone()),
+                "grokbuild" => grok_ids.push(sid.clone()),
+                "" => ccs_unknown_ids.push(sid.clone()),
+                _ => {
+                    // 其他 CCS 子客户端（gemini / mcode / hermes 等）暂无本地元数据解析器
+                }
+            },
+            _ => {
+                // 扫描型源由各自 scanner 写入 sessions 表，不走查询期扫盘
             }
-        })
-        .cloned()
-        .collect();
-    if uncached.is_empty() {
-        return Ok((project_map, title_map));
+        }
     }
 
-    // 2. 从声明会话管理能力的数据源获取 (OpenCode: session.directory)。
-    // 不做会话管理的源（如 ZCode）不参与跨源标题/项目解析
-    let mut resolved: HashMap<String, (String, String, String)> = HashMap::new();
-    for source_entry in data_sources.iter() {
-        if !source_entry.source.capabilities().session_management {
-            continue;
-        }
-        let remaining: Vec<String> = uncached.iter()
-            .filter(|id| !resolved.contains_key(*id))
-            .cloned()
-            .collect();
-        if remaining.is_empty() { break; }
-        let tag = source_entry.source.title_source_tag().unwrap_or("");
-        if let Some(titles_result) = source_entry.source.get_session_titles_from_provider(&remaining) {
-            if let Ok(titles) = titles_result {
+    let mut newly_resolved: HashMap<String, (String, String, String, String, String)> = HashMap::new();
+    // value = (db_type, client_type, project_dir, project_kind, title)
+
+    // 1. OpenCode 源库查询
+    if !opencode_ids.is_empty() {
+        for entry in data_sources.iter() {
+            if entry.db_type != DbType::OpenCode {
+                continue;
+            }
+            if let Some(Ok(titles)) = entry.source.get_session_titles_from_provider(&opencode_ids) {
                 for (id, (title, project)) in titles {
-                    resolved.insert(id, (title, project, tag.to_string()));
+                    let kind = if project.is_empty() { "none" } else { "local_path" };
+                    newly_resolved.insert(
+                        id,
+                        (
+                            "OpenCode".to_string(),
+                            "opencode".to_string(),
+                            project,
+                            kind.to_string(),
+                            title,
+                        ),
+                    );
                 }
             }
         }
     }
 
-    // 3. Grok Build summary.json（精确目录匹配，须在 Codex 时间戳匹配之前）
-    let remaining_for_grok: Vec<String> = uncached.iter()
-        .filter(|id| !resolved.contains_key(*id))
-        .cloned()
-        .collect();
-    if !remaining_for_grok.is_empty() {
-        for (id, (title, project)) in crate::services::grok_sessions::resolve_grok_titles(&remaining_for_grok) {
-            resolved.insert(id, (title, project, "grokbuild".to_string()));
+    // 2. Grok Build（精准目录匹配）
+    let mut grok_targets = grok_ids;
+    grok_targets.extend(ccs_unknown_ids.iter().cloned());
+    if !grok_targets.is_empty() {
+        for (id, (title, project)) in crate::services::grok_sessions::resolve_grok_titles(&grok_targets) {
+            let kind = if project.is_empty() { "none" } else { "local_path" };
+            newly_resolved.insert(
+                id,
+                (
+                    "CCS".to_string(),
+                    "grokbuild".to_string(),
+                    project,
+                    kind.to_string(),
+                    title,
+                ),
+            );
         }
     }
 
-    // 4. Codex JSONL 兜底（先按 session_id 匹配，再按时间戳匹配）
-    let remaining_for_codex: Vec<String> = uncached.iter()
-        .filter(|id| !resolved.contains_key(*id))
-        .cloned()
-        .collect();
-    if !remaining_for_codex.is_empty() {
-        // Codex 用量经 CCS 代理记录，时间戳匹配仅取 CCS 源
+    // 3. Codex JSONL（精准 + CCS 时间戳匹配）
+    let mut codex_targets = codex_ids;
+    for id in &ccs_unknown_ids {
+        if !newly_resolved.contains_key(id) {
+            codex_targets.push(id.clone());
+        }
+    }
+    if !codex_targets.is_empty() {
         let codex_resolved = crate::services::codex_sessions::resolve_codex_titles(
-            &remaining_for_codex,
+            &codex_targets,
             |ids| {
                 let mut map: HashMap<String, Vec<i64>> = HashMap::new();
                 for entry in data_sources.iter() {
-                    if !matches!(entry.db_type, crate::services::data_source::DbType::ExternalDb) {
+                    if !matches!(entry.db_type, DbType::ExternalDb) {
                         continue;
                     }
                     if let Ok(timestamps) = entry.source.get_session_timestamps(ids) {
@@ -251,39 +294,72 @@ pub fn resolve_session_projects(
             },
         );
         for (id, (title, project)) in codex_resolved {
-            resolved.insert(id, (title, project, "codex".to_string()));
+            let kind = if project.is_empty() { "none" } else { "local_path" };
+            newly_resolved.insert(
+                id,
+                (
+                    "CCS".to_string(),
+                    "codex".to_string(),
+                    project,
+                    kind.to_string(),
+                    title,
+                ),
+            );
         }
     }
 
-    // 5. Claude JSONL 兜底
-    let remaining_for_jsonl: Vec<String> = uncached.iter()
-        .filter(|id| !resolved.contains_key(*id))
-        .cloned()
-        .collect();
-    if !remaining_for_jsonl.is_empty() {
-        for id in &remaining_for_jsonl {
-            if let Some((title, project)) = generate_title(id) {
-                resolved.insert(id.clone(), (title, project, "claudecode".to_string()));
-            }
+    // 4. Claude JSONL
+    let mut claude_targets = claude_ids;
+    for id in &ccs_unknown_ids {
+        if !newly_resolved.contains_key(id) {
+            claude_targets.push(id.clone());
+        }
+    }
+    for id in &claude_targets {
+        if let Some((title, project)) = generate_title(id) {
+            let kind = if project.is_empty() { "none" } else { "local_path" };
+            newly_resolved.insert(
+                id.clone(),
+                (
+                    "CCS".to_string(),
+                    "claude".to_string(),
+                    project,
+                    kind.to_string(),
+                    title,
+                ),
+            );
         }
     }
 
-    // 6. 合并结果 + 写入 sessions 表（包括未找到的，标记 not_found 避免重复扫描）
-    for id in &uncached {
-        if let Some((title, project, source)) = resolved.remove(id) {
-            if !title.is_empty() { title_map.insert(id.clone(), title.clone()); }
-            if !project.is_empty() { project_map.insert(id.clone(), project.clone()); }
-            app_db.save_session(id, &project, &title, &source)?;
-            app_db.save_session_title(id, &format!("{}|{}", title, project), &source)?;
-        } else {
-            app_db.save_session(id, "", "", "not_found")?;
+    // 5. 写回 sessions 表并合并返回
+    for (sid, (db_type, client_type, project_dir, project_kind, title)) in newly_resolved {
+        let _ = app_db.upsert_session_meta(
+            &sid,
+            &db_type,
+            &client_type,
+            &project_dir,
+            &project_kind,
+            &title,
+            false,
+        );
+        let entry = metas.entry(sid.clone()).or_insert_with(|| SessionMetaRow {
+            session_id: sid,
+            ..Default::default()
+        });
+        if !db_type.is_empty() {
+            entry.db_type = db_type;
+        }
+        if !client_type.is_empty() {
+            entry.client_type = client_type;
+        }
+        if entry.project_dir.is_empty() && !project_dir.is_empty() {
+            entry.project_dir = project_dir;
+            entry.project_kind = project_kind;
+        }
+        if entry.title.is_empty() && !title.is_empty() {
+            entry.title = title;
         }
     }
 
-    Ok((project_map, title_map))
-}
-
-/// 通过 sessionId 查找 JSONL 文件路径
-pub fn find_jsonl_path(session_id: &str) -> Option<String> {
-    find_jsonl(session_id).map(|path| path.to_string_lossy().to_string())
+    Ok(metas)
 }

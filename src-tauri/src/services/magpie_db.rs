@@ -98,6 +98,7 @@ impl MagpieDbService {
                         provider_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                         request_id: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                         db_type: SOURCE.to_string(),
+                        client_hint: String::new(),
                         created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                         input_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                         output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -377,8 +378,9 @@ impl DataSource for MagpieDbService {
 
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities {
-            session_management: false,
-            project_attribution: false,
+            session_granularity: super::data_source::SessionGranularity::None,
+            project_kind: super::data_source::ProjectKind::None,
+            fallback_group_by_source: false,
             incremental_scan: true,
         }
     }
@@ -485,7 +487,7 @@ mod tests {
         assert!(svc.get_session_breakdown(&params).unwrap().is_empty());
         assert!(svc.get_session_request_tokens(&params).unwrap().is_empty());
         assert!(svc.get_session_timestamps(&["s1".into()]).unwrap().is_empty());
-        assert!(!svc.capabilities().session_management);
+        assert!(!svc.capabilities().supports_sessions());
         assert!(svc.capabilities().incremental_scan);
 
         std::fs::remove_file(&path).ok();

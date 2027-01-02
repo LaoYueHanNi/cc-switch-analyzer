@@ -3,11 +3,10 @@ import { getVersion } from '@tauri-apps/api/app'
 import { open } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { check } from '@tauri-apps/plugin-updater'
-import type { PlatformAdapter, DbResult, SourceInfo, RefreshResult, FilterParams, CcsSessionFilter, PricingOverrideData, TimePricingRuleData, UpdateTimePricingRuleData, ProjectGroupStats, ProjectSessionDetail, UpdateInfo, OpenTaskSessionsResult, CursorSyncResult, CursorStatusInfo, CursorCsvPreviewPage, CursorOverrideAction, HookBackupResult, HookMergeResult, DefaultPaths, DshScanResult, DshSettings, MagpieSettings, TmServiceStatus, MenubarStatus, BackgroundModeStatus } from './types'
+import type { PlatformAdapter, DbResult, SourceInfo, RefreshResult, FilterParams, CcsSessionFilter, PricingOverrideData, TimePricingRuleData, UpdateTimePricingRuleData, SessionQueryParams, SessionListParams, SessionGroupsResponse, SessionListResponse, SessionExpandedDetail, UpdateInfo, CursorSyncResult, CursorStatusInfo, CursorCsvPreviewPage, CursorOverrideAction, HookBackupResult, HookMergeResult, DefaultPaths, DshScanResult, DshSettings, MagpieSettings, TmServiceStatus, MenubarStatus, BackgroundModeStatus } from './types'
 import type { SummaryData, ModelBreakdown, ProviderBreakdown, RealtimeBucket, RealtimeRequestLog, DailyTrendRow } from '@/types/database'
-import type { PrecomputeQueryResult, SessionWithCost } from '@/types/common'
+import type { PrecomputeQueryResult } from '@/types/common'
 import type { PricingData, PricingFamily } from '@/types/pricing'
-import type { TaskWithStats, TaskSessionInput } from '@/types/task'
 
 interface TauriFilterParams {
   fromEpoch?: number
@@ -33,6 +32,28 @@ function toTauriParams(params: FilterParams): TauriFilterParams {
     tzOffset: -(new Date().getTimezoneOffset() / 60),
     providerId: params.providerId || undefined,
     modelId: params.modelId || undefined,
+    ccsFilterSessionApps: params.ccsFilterSessionApps?.length ? params.ccsFilterSessionApps : undefined
+  }
+}
+
+interface TauriSessionQueryParams {
+  fromEpoch?: number
+  toEpoch?: number
+  tzOffset: number
+  clientTypes?: string[]
+  search?: string
+  sortBy?: string
+  ccsFilterSessionApps?: string[]
+}
+
+function toTauriSessionQueryParams(params: SessionQueryParams): TauriSessionQueryParams {
+  return {
+    fromEpoch: params.fromDate ? localDateToEpoch(params.fromDate) : undefined,
+    toEpoch: params.toDate ? localDateToEpochEndExclusive(params.toDate) : undefined,
+    tzOffset: -(new Date().getTimezoneOffset() / 60),
+    clientTypes: params.clientTypes?.length ? params.clientTypes : undefined,
+    search: params.search?.trim() ? params.search.trim() : undefined,
+    sortBy: params.sortBy || undefined,
     ccsFilterSessionApps: params.ccsFilterSessionApps?.length ? params.ccsFilterSessionApps : undefined
   }
 }
@@ -142,9 +163,6 @@ export const platformAdapter: PlatformAdapter = {
   async queryRealtimeLogs(since?: number): Promise<RealtimeLogsPage> {
     return invoke<RealtimeLogsPage>('query_realtime_logs', { since: since ?? null })
   },
-  async querySessionsWithCost(params: FilterParams, project?: string): Promise<{ sessions: SessionWithCost[]; availableProjects: string[] }> {
-    return invoke<{ sessions: SessionWithCost[]; availableProjects: string[] }>('query_sessions_with_cost', { params: toTauriParams(params), project: project || null })
-  },
   // 定价
   async getAllPricing(): Promise<PricingData[]> {
     return invoke<PricingData[]>('get_all_pricing')
@@ -225,15 +243,27 @@ export const platformAdapter: PlatformAdapter = {
   async removeUserAlias(modelId: string, alias: string): Promise<void> {
     return invoke<void>('remove_user_alias', { modelId, alias })
   },
-  async getSessionTitles(sessionIds: string[]) {
-    return invoke<Record<string, { title: string; project: string; source: string }>>('get_session_titles', { sessionIds })
+  // 会话分析与终端恢复
+  async querySessionGroups(params: SessionQueryParams): Promise<SessionGroupsResponse> {
+    return invoke<SessionGroupsResponse>('query_session_groups', {
+      params: toTauriSessionQueryParams(params)
+    })
   },
-  // 会话管理
-  async querySessionProjectGroups(params: FilterParams): Promise<ProjectGroupStats[]> {
-    return invoke<ProjectGroupStats[]>('query_session_project_groups', { params: toTauriParams(params) })
+  async querySessionList(params: SessionListParams): Promise<SessionListResponse> {
+    return invoke<SessionListResponse>('query_session_list', {
+      params: {
+        ...toTauriSessionQueryParams(params),
+        groupKey: params.groupKey || undefined,
+        page: params.page ?? 1,
+        pageSize: params.pageSize ?? 50
+      }
+    })
   },
-  async queryProjectSessionDetails(params: FilterParams, sessionIds: string[]): Promise<ProjectSessionDetail[]> {
-    return invoke<ProjectSessionDetail[]>('query_project_session_details', { params: toTauriParams(params), sessionIds })
+  async querySessionDetail(params: SessionQueryParams, sessionId: string): Promise<SessionExpandedDetail> {
+    return invoke<SessionExpandedDetail>('query_session_detail', {
+      params: toTauriSessionQueryParams(params),
+      sessionId
+    })
   },
   async openClaudeTerminal(projectDir: string): Promise<void> {
     return invoke<void>('open_claude_terminal', { projectDir })
@@ -243,9 +273,6 @@ export const platformAdapter: PlatformAdapter = {
   },
   async resumeClaudeSession(sessionId: string, projectDir?: string): Promise<void> {
     return invoke<void>('resume_claude_session', { sessionId, projectDir: projectDir || null })
-  },
-  async deleteClaudeSession(sessionId: string): Promise<boolean> {
-    return invoke<boolean>('delete_claude_session', { sessionId })
   },
   async getCcswitchProviders(dbPath: string): Promise<{ id: string; name: string; hasEnv: boolean }[]> {
     return invoke<{ id: string; name: string; hasEnv: boolean }[]>('get_ccswitch_providers', { dbPath })
@@ -386,39 +413,6 @@ export const platformAdapter: PlatformAdapter = {
   },
   async consumePendingUpdate(): Promise<boolean> {
     return invoke<boolean>('consume_pending_update')
-  },
-  // 任务管理
-  async listTasks(): Promise<TaskWithStats[]> {
-    return invoke<TaskWithStats[]>('list_tasks')
-  },
-  async getTaskDetail(taskId: number): Promise<TaskDetail> {
-    return invoke<TaskDetail>('get_task_detail', { taskId })
-  },
-  async createTask(title: string, description: string, status: string): Promise<number> {
-    return invoke<number>('create_task', { title, description, status })
-  },
-  async updateTask(taskId: number, title: string, description: string, status: string): Promise<void> {
-    return invoke<void>('update_task', { taskId, title, description, status })
-  },
-  async deleteTask(taskId: number): Promise<void> {
-    return invoke<void>('delete_task', { taskId })
-  },
-  async addSessionsToTask(taskId: number, sessions: TaskSessionInput[]): Promise<void> {
-    return invoke<void>('add_sessions_to_task', { taskId, sessions })
-  },
-  async getTaskSessionDetail(taskId: number, sessionId: string): Promise<ProjectSessionDetail> {
-    return invoke<ProjectSessionDetail>('get_task_session_detail', { taskId, sessionId })
-  },
-  async openTaskAgent(agentSource: string, projectDir: string, providerId?: string, dbPath?: string): Promise<void> {
-    return invoke<void>('open_task_agent', {
-      agentSource,
-      projectDir,
-      providerId: providerId || null,
-      dbPath: dbPath || null
-    })
-  },
-  async openTaskSessions(taskId: number): Promise<OpenTaskSessionsResult> {
-    return invoke<OpenTaskSessionsResult>('open_task_sessions', { taskId })
   },
   async checkForUpdate(proxy?: string): Promise<UpdateInfo | null> {
     const opts = proxy ? { proxy } : undefined

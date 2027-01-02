@@ -179,6 +179,7 @@ pub fn parse_kimi_line(
         cache_creation,
         created_at,
         project: project_dir.to_string(),
+        title: String::new(),
         latency: 0,
         first_token_latency: 0,
     })
@@ -469,24 +470,15 @@ fn scan_kimi_wire_incremental(
 
     // 会话项目归属与标题入库
     if !target.session_id.is_empty() {
-        let _ = tx.execute(
-            "INSERT INTO sessions (session_id, project_dir, title, source)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(session_id) DO UPDATE SET
-               project_dir = CASE WHEN sessions.project_dir = '' THEN excluded.project_dir ELSE sessions.project_dir END,
-               title = CASE WHEN sessions.title = '' THEN excluded.title ELSE sessions.title END",
-            rusqlite::params![
-                target.session_id,
-                target.project_dir,
-                target.title,
-                KIMI_SOURCE,
-            ],
-        );
-
-        let _ = tx.execute(
-            "INSERT OR REPLACE INTO session_titles (session_id, title, source, created_at)
-             VALUES (?1, ?2, ?3, strftime('%s','now'))",
-            rusqlite::params![target.session_id, target.title, KIMI_SOURCE],
+        let _ = AppDbService::upsert_session_meta_on_conn(
+            &tx,
+            &target.session_id,
+            KIMI_SOURCE,
+            "kimi",
+            &target.project_dir,
+            "local_path",
+            &target.title,
+            false,
         );
     }
 
@@ -615,10 +607,14 @@ mod tests {
                 PRIMARY KEY (file_path, source)
             );
             CREATE TABLE sessions (
-                session_id TEXT PRIMARY KEY, project_dir TEXT, title TEXT, source TEXT
-            );
-            CREATE TABLE session_titles (
-                session_id TEXT PRIMARY KEY, title TEXT, source TEXT, created_at INTEGER
+                session_id TEXT PRIMARY KEY,
+                project_dir TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                db_type TEXT NOT NULL DEFAULT '',
+                client_type TEXT NOT NULL DEFAULT '',
+                project_kind TEXT NOT NULL DEFAULT 'none',
+                updated_at INTEGER NOT NULL DEFAULT 0
             );",
         ).unwrap();
 

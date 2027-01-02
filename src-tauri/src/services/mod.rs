@@ -33,7 +33,6 @@ pub mod http_server;
 pub mod menubar;
 #[cfg(target_os = "macos")]
 pub mod menubar_macos;
-pub mod multi_terminal;
 pub mod opencode_db;
 pub mod pipeline;
 pub mod precompute;

@@ -26,6 +26,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::services::app_db::AppDbService;
@@ -1611,6 +1612,9 @@ fn scan_antigravity_inner(
     app_db: &AppDbService,
     use_cold_cache: bool,
 ) -> Result<DshScanResult, String> {
+    // 无论 IDE 是否正在运行，先同步本地 conversation_summaries.db 的标题、工作区与父子代理归属
+    sync_antigravity_session_metadata(app_db);
+
     let candidates = scan_session_candidates(use_cold_cache);
     let total_candidates = candidates.len();
     let now = Instant::now();
@@ -1692,6 +1696,263 @@ pub fn imported_record_count(app_db: &AppDbService) -> i64 {
     app_db
         .get_session_log_count(ANTIGRAVITY_SOURCE)
         .unwrap_or(0)
+}
+
+// ========== conversation_summaries.db 只读元数据同步 ==========
+
+/// 记录各 `conversation_summaries.db` 上次同步的 SQLite content stamp，未变则跳过
+static SUMMARY_DB_STAMPS: Mutex<Option<HashMap<PathBuf, i64>>> = Mutex::new(None);
+
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+/// 将 `file://` URI 转为本地文件系统路径（兼容 macOS/Linux `/Users/...` 与 Windows `C:/...`）
+fn file_uri_to_local_path(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    let rest = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))?;
+    if rest.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_uri_path(rest);
+    // Windows URI 形式: `/C:/Users/...` → 去掉前导斜杠变成 `C:/Users/...`
+    let b = decoded.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        return Some(decoded[1..].to_string());
+    }
+    Some(decoded)
+}
+
+/// 解析 Antigravity `workspace_uris` 列（JSON 数组或单个 `file://` URI），提取首个本地路径。
+pub(crate) fn parse_first_workspace_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return String::new();
+    }
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+        for item in arr {
+            if let Some(uri) = item.as_str() {
+                if let Some(path) = file_uri_to_local_path(uri) {
+                    return path;
+                }
+            }
+        }
+        return String::new();
+    }
+    file_uri_to_local_path(trimmed).unwrap_or_default()
+}
+
+/// 只读打开指定的 `conversation_summaries.db`，将标题、本地工作区路径与父子代理关系同步到 `pricing.db::sessions`。
+/// 严格使用 `SQLITE_OPEN_READ_ONLY`，绝不修改 Antigravity 外部数据库。
+pub(crate) fn sync_antigravity_summaries_from_db(
+    app_db: &AppDbService,
+    summary_db_path: &Path,
+) -> Result<usize, String> {
+    if !summary_db_path.is_file() {
+        return Ok(0);
+    }
+    let src = Connection::open_with_flags(summary_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("只读打开 Antigravity 摘要库失败: {}", e))?;
+    let _ = src.busy_timeout(Duration::from_millis(500));
+
+    let has_summaries: bool = src
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='conversation_summaries'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_summaries {
+        return Ok(0);
+    }
+
+    // 额外读取 conversation_parents（如存在）作为父关系兜底
+    let mut extra_parents: HashMap<String, String> = HashMap::new();
+    let has_parents_tbl: bool = src
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='conversation_parents'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_parents_tbl {
+        if let Ok(mut stmt) = src.prepare("SELECT conversation_id, parent_id FROM conversation_parents") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0).unwrap_or_default(),
+                    row.get::<_, String>(1).unwrap_or_default(),
+                ))
+            }) {
+                for r in rows.flatten() {
+                    if !r.0.is_empty() && !r.1.is_empty() {
+                        extra_parents.insert(r.0, r.1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 检测列是否存在，避免旧版 Antigravity schema 差异报错
+    let cols: std::collections::HashSet<String> = src
+        .prepare("PRAGMA table_info(conversation_summaries)")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+
+    let title_expr = if cols.contains("title") { "COALESCE(title, '')" } else { "''" };
+    let ws_expr = if cols.contains("workspace_uris") { "COALESCE(workspace_uris, '')" } else { "''" };
+    let parent_expr = if cols.contains("parent_conversation_id") {
+        "COALESCE(parent_conversation_id, '')"
+    } else {
+        "''"
+    };
+    let agent_expr = if cols.contains("agent_name") { "COALESCE(agent_name, '')" } else { "''" };
+
+    let sql = format!(
+        "SELECT conversation_id, {title_expr}, {ws_expr}, {parent_expr}, {agent_expr}
+         FROM conversation_summaries
+         WHERE conversation_id IS NOT NULL AND conversation_id <> ''"
+    );
+
+    let mut stmt = src
+        .prepare(&sql)
+        .map_err(|e| format!("查询 Antigravity 摘要表失败: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| format!("读取 Antigravity 摘要表失败: {}", e))?;
+
+    let mut entries: Vec<(String, String, String, String, String)> = Vec::new();
+    for r in rows.flatten() {
+        entries.push(r);
+    }
+
+    if entries.is_empty() && extra_parents.is_empty() {
+        return Ok(0);
+    }
+
+    let conn = app_db.conn();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启 Antigravity 元数据同步事务失败: {}", e))?;
+
+    let mut synced = 0usize;
+    let mut seen_ids = std::collections::HashSet::with_capacity(entries.len());
+    for (sid, raw_title, raw_ws, raw_parent, raw_agent) in entries {
+        seen_ids.insert(sid.clone());
+        let parent_id = if !raw_parent.trim().is_empty() {
+            raw_parent.trim().to_string()
+        } else {
+            extra_parents.get(&sid).cloned().unwrap_or_default()
+        };
+        let agent_name = raw_agent.trim().to_string();
+        let title = raw_title.trim().to_string();
+        let project_dir = parse_first_workspace_path(&raw_ws);
+        let project_kind = if project_dir.is_empty() { "none" } else { "local_path" };
+
+        let _ = AppDbService::upsert_session_meta_with_parent_on_conn(
+            &tx,
+            &sid,
+            ANTIGRAVITY_SOURCE,
+            "antigravity",
+            &project_dir,
+            project_kind,
+            &title,
+            &parent_id,
+            &agent_name,
+            true,
+        );
+        synced += 1;
+    }
+
+    for (sid, parent_id) in extra_parents {
+        if seen_ids.contains(&sid) {
+            continue;
+        }
+        let _ = AppDbService::upsert_session_meta_with_parent_on_conn(
+            &tx,
+            &sid,
+            ANTIGRAVITY_SOURCE,
+            "antigravity",
+            "",
+            "none",
+            "",
+            &parent_id,
+            "",
+            false,
+        );
+        synced += 1;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("提交 Antigravity 元数据同步事务失败: {}", e))?;
+    Ok(synced)
+}
+
+/// 遍历 `~/.gemini/antigravity*` 下所有存在的 `conversation_summaries.db`，
+/// 仅在数据库内容戳（主库 + WAL）变化时同步，将父子代理归属、原生标题与工作区路径写入 `pricing.db::sessions`。
+pub fn sync_antigravity_session_metadata(app_db: &AppDbService) -> usize {
+    let Some(home) = dirs::home_dir() else {
+        return 0;
+    };
+    let gemini_dir = home.join(".gemini");
+    let mut total_synced = 0usize;
+
+    for root in DATA_ROOTS {
+        let db_path = gemini_dir.join(root).join("conversation_summaries.db");
+        if !db_path.is_file() {
+            continue;
+        }
+        let stamp = crate::utils::sqlite_content_stamp(&db_path);
+        let unchanged = SUMMARY_DB_STAMPS
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|m| m.get(&db_path).copied()))
+            .map(|prev| prev == stamp && stamp != 0)
+            .unwrap_or(false);
+        if unchanged {
+            continue;
+        }
+        match sync_antigravity_summaries_from_db(app_db, &db_path) {
+            Ok(count) => {
+                total_synced += count;
+                if let Ok(mut g) = SUMMARY_DB_STAMPS.lock() {
+                    g.get_or_insert_with(HashMap::new).insert(db_path, stamp);
+                }
+            }
+            Err(e) => {
+                log::warn!("[ANTIGRAVITY] 同步会话摘要库失败 ({}): {}", db_path.display(), e);
+            }
+        }
+    }
+    total_synced
 }
 
 #[cfg(test)]
@@ -2552,5 +2813,63 @@ mod tests {
         );
         assert!(result.files_scanned > 0);
         assert!(result.imported > 0);
+    }
+
+    #[test]
+    fn parse_first_workspace_path_handles_posix_windows_and_percent_encoding() {
+        assert_eq!(
+            parse_first_workspace_path(r#"["file:///Users/demo/my%20app","file:///Users/demo/other"]"#),
+            "/Users/demo/my app"
+        );
+        assert_eq!(
+            parse_first_workspace_path(r#"["file:///C:/Users/demo/repo"]"#),
+            "C:/Users/demo/repo"
+        );
+        assert_eq!(parse_first_workspace_path(""), "");
+        assert_eq!(parse_first_workspace_path("[]"), "");
+    }
+
+    #[test]
+    fn sync_antigravity_summaries_imports_parent_child_title_and_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let summary_path = temp.path().join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&summary_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO conversation_summaries VALUES
+                    ('root-1', '重构会话模块', '[\"file:///Users/demo/cc-switch-analyzer\"]', '', ''),
+                    ('child-1', '', '[\"file:///Users/demo/.gemini/antigravity/worktrees/tmp\"]', 'root-1', 'research'),
+                    ('child-2', '', '', 'root-1', 'browser');",
+            )
+            .unwrap();
+        }
+
+        let app_db = AppDbService::new_in_memory().unwrap();
+        let count = sync_antigravity_summaries_from_db(&app_db, &summary_path).unwrap();
+        assert_eq!(count, 3);
+
+        let metas = app_db
+            .get_session_metas(&["root-1".into(), "child-1".into(), "child-2".into()])
+            .unwrap();
+        let root = metas.get("root-1").unwrap();
+        assert_eq!(root.title, "重构会话模块");
+        assert_eq!(root.project_dir, "/Users/demo/cc-switch-analyzer");
+        assert_eq!(root.project_kind, "local_path");
+        assert!(root.parent_session_id.is_empty());
+
+        let c1 = metas.get("child-1").unwrap();
+        assert_eq!(c1.parent_session_id, "root-1");
+        assert_eq!(c1.agent_name, "research");
+
+        let c2 = metas.get("child-2").unwrap();
+        assert_eq!(c2.parent_session_id, "root-1");
+        assert_eq!(c2.agent_name, "browser");
     }
 }

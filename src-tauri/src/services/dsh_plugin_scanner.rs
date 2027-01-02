@@ -140,6 +140,7 @@ fn parse_plugin_line(line: &str) -> Option<ParsedRow> {
         cache_creation,
         created_at,
         project: String::new(),
+        title: String::new(),
         latency,
         first_token_latency,
     })

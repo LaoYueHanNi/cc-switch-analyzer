@@ -16,26 +16,74 @@ pub type StreamingRecord = (String, String, String, i64, i64, i64, i64, i64, i64
 
 static SOURCE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// 数据源能力声明：每个数据源显式标记支持的能力，
-/// 管道与前端据此分流，取代散落的 None/Err/字符串特判。
+/// 会话粒度声明：决定数据源是否进入会话分析模块。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionGranularity {
+    /// 真实端侧或子客户端会话，进入会话分析模块
+    Real,
+    /// 纯网关或按日聚合（Cursor / AIProxy / Magpie），不进入会话分析模块
+    None,
+}
+
+/// 项目归属形态：决定一级分组类型，以及是否允许打开本地终端/复制磁盘路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    /// 真实本地磁盘路径，可跨工具聚合、可打开终端与复制路径
+    LocalPath,
+    /// 逻辑工作区名（Proma），仅用于分组展示，绝不触发终端打开
+    Workspace,
+    /// 无项目归属（Antigravity / ZCode / MiniMax 等），按源独立成组
+    None,
+}
+
+impl ProjectKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProjectKind::LocalPath => "local_path",
+            ProjectKind::Workspace => "workspace",
+            ProjectKind::None => "none",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "local_path" => ProjectKind::LocalPath,
+            "workspace" => ProjectKind::Workspace,
+            _ => ProjectKind::None,
+        }
+    }
+}
+
+/// 数据源能力声明：每个数据源显式标记正交能力，
+/// 管道与前端据此分流，取代粗粒度单一开关与字符串特判。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceCapabilities {
-    /// 会话管理：数据进入 sessions 表管理流程（会话 Tab 展示、恢复、
-    /// 项目分组），实时 Tab 提供二级会话分组。不支持 ≠ 不取 session_id
-    /// （去重指纹、日志关联仍会使用）。
-    pub session_management: bool,
-    /// 原始数据可提供项目归属信息（cwd / workspace / directory）
-    pub project_attribution: bool,
+    /// 会话粒度：决定是否进入会话分析视图
+    pub session_granularity: SessionGranularity,
+    /// 项目归属形态：决定分组区域与终端能力
+    pub project_kind: ProjectKind,
+    /// 单条会话缺少项目目录时是否按数据源独立成应用分组卡（而非归入「未归属项目」）。
+    /// `ProjectKind::None` 的源天然按源分组；`LocalPath` 源允许合法无目录场景（如 Antigravity 全局对话、DSH 无 cwd 记录）时显式开启。
+    pub fallback_group_by_source: bool,
     /// 扫描入库 pricing.db 并支持增量（mtime + 行 offset）
     pub incremental_scan: bool,
+}
+
+impl SourceCapabilities {
+    pub fn supports_sessions(&self) -> bool {
+        self.session_granularity == SessionGranularity::Real
+    }
 }
 
 impl Default for SourceCapabilities {
     fn default() -> Self {
         Self {
-            session_management: false,
-            project_attribution: false,
+            session_granularity: SessionGranularity::None,
+            project_kind: ProjectKind::None,
+            fallback_group_by_source: false,
             incremental_scan: false,
         }
     }
@@ -102,6 +150,10 @@ pub trait DataSource: Send + Sync {
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::default()
     }
+
+    /// 会话查询前按需同步该数据源的外部元数据（标题 / 项目路径 / 父子代理关系）到 `pricing.db::sessions`。
+    /// 实现方必须自带 mtime / content stamp 缓存，确保未变更时零 I/O 开销；默认空操作。
+    fn sync_session_metadata(&self, _app_db: &crate::services::app_db::AppDbService) {}
 
     /// 设置 CCS 会话日志同步记录过滤（app_type 列表）；None/空 = 不过滤。
     /// 仅 CCS（ExternalDb）消费，其余数据源默认忽略。

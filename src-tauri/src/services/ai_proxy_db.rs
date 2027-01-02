@@ -1066,6 +1066,7 @@ impl AiProxyDbService {
                 provider_id: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 request_id: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 db_type: "AIProxy".to_string(),
+                client_hint: String::new(),
                 created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 input_tokens,
                 output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),

@@ -1108,6 +1108,7 @@ impl ExternalDbService {
                 provider_id: provider_id.clone(),
                 request_id: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 db_type: "CCS".to_string(),
+                client_hint: app_type.to_ascii_lowercase(),
                 created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 input_tokens,
                 output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -1151,10 +1152,11 @@ impl super::data_source::DataSource for ExternalDbService {
     fn stream_records(&self, since: Option<i64>, on_record: &mut dyn FnMut(crate::services::data_source::StreamingRecord)) -> Result<(), String> { self.stream_records(since, on_record) }
     fn get_filtered_records(&self, params: &FilterParams) -> Result<Vec<RawRecord>, String> { self.get_filtered_raw_records(params) }
     fn capabilities(&self) -> super::data_source::SourceCapabilities {
-        // CCS：会话管理覆盖 Claude Code / Codex / Grok Build 三个子终端
+        // CCS：承载 Claude Code / Codex / Grok Build / Gemini CLI 等子终端，按 app_type 拆分
         super::data_source::SourceCapabilities {
-            session_management: true,
-            project_attribution: true,
+            session_granularity: super::data_source::SessionGranularity::Real,
+            project_kind: super::data_source::ProjectKind::LocalPath,
+            fallback_group_by_source: false,
             incremental_scan: false,
         }
     }

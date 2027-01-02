@@ -1143,6 +1143,7 @@ impl OpenCodeDbService {
                 // request_id 列，用它填入 request_id 供去重强键与同源重复行判重。
                 request_id: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 db_type: "OpenCode".to_string(),
+                client_hint: String::new(),
                 created_at: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 input_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 output_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
@@ -1254,8 +1255,9 @@ impl super::data_source::DataSource for OpenCodeDbService {
     }
     fn capabilities(&self) -> super::data_source::SourceCapabilities {
         super::data_source::SourceCapabilities {
-            session_management: true,
-            project_attribution: true,
+            session_granularity: super::data_source::SessionGranularity::Real,
+            project_kind: super::data_source::ProjectKind::LocalPath,
+            fallback_group_by_source: false,
             incremental_scan: false,
         }
     }

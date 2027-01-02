@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::services::app_db::AppDbService;
-use crate::services::dsh_scanner::{metadata_modified_nanos, scan_file_incremental, DshScanResult, ParsedRow};
+use crate::services::dsh_scanner::{metadata_modified_nanos, DshScanResult};
 use crate::utils;
 
 /// Proma 数据源标识(也用作 provider_id 与 session_request_logs.source)
@@ -38,13 +38,34 @@ struct PromaUsage {
     latency: i64,
 }
 
-/// 加载 workspace 项目名映射:
-/// - key = 会话 id(agent-sessions[].id,即会话文件名)
-/// - value = 项目名(agent-workspaces[].name)
-/// 索引缺失/解析失败返回空映射(仅失去项目归属,不影响用量统计)。
-fn load_workspace_names(proma_root: &Path) -> HashMap<String, String> {
+/// Proma 会话索引条目（来自 agent-sessions.json + agent-workspaces.json）
+struct PromaSessionMeta {
+    workspace_name: String,
+    title: String,
+}
+
+fn clean_proma_title(raw: &str) -> String {
+    let first_line = raw
+        .trim()
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = cleaned.chars().take(80).collect();
+    if cleaned.chars().count() > 80 {
+        out.push('…');
+    }
+    out
+}
+
+/// 加载会话元数据索引：
+/// - key = 会话 id（agent-sessions[].id，即会话文件名）
+/// - value = (workspace_name, title)
+/// 索引缺失/解析失败返回空映射（仅失去项目归属/索引标题，不影响用量统计）。
+fn load_session_index(proma_root: &Path) -> HashMap<String, PromaSessionMeta> {
     let mut ws_names: HashMap<String, String> = HashMap::new();
-    let mut sid_to_ws: HashMap<String, String> = HashMap::new();
+    let mut result: HashMap<String, PromaSessionMeta> = HashMap::new();
 
     if let Ok(text) = std::fs::read_to_string(proma_root.join("agent-workspaces.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -64,22 +85,61 @@ fn load_workspace_names(proma_root: &Path) -> HashMap<String, String> {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
             if let Some(list) = v.get("sessions").and_then(Value::as_array) {
                 for s in list {
-                    if let (Some(id), Some(ws)) = (
-                        s.get("id").and_then(Value::as_str),
-                        s.get("workspaceId").and_then(Value::as_str),
-                    ) {
-                        sid_to_ws.insert(id.to_string(), ws.to_string());
+                    let Some(id) = s.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let ws_name = s
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .and_then(|ws| ws_names.get(ws))
+                        .cloned()
+                        .unwrap_or_default();
+                    let title = s
+                        .get("title")
+                        .or_else(|| s.get("name"))
+                        .and_then(Value::as_str)
+                        .map(clean_proma_title)
+                        .unwrap_or_default();
+                    if !ws_name.is_empty() || !title.is_empty() {
+                        result.insert(
+                            id.to_string(),
+                            PromaSessionMeta {
+                                workspace_name: ws_name,
+                                title,
+                            },
+                        );
                     }
                 }
             }
         }
     }
 
-    // 折叠为 会话id → 项目名
-    sid_to_ws
-        .into_iter()
-        .filter_map(|(sid, ws)| ws_names.get(&ws).cloned().map(|n| (sid, n)))
-        .collect()
+    result
+}
+
+/// 从 Proma JSONL 首条 user 消息提取兜底标题（当 agent-sessions.json 缺失 title 时使用）
+fn extract_proma_user_title(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let is_user = v.get("type").and_then(Value::as_str) == Some("user")
+        || v.get("role").and_then(Value::as_str) == Some("user");
+    if !is_user {
+        return None;
+    }
+    let content = v
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .or_else(|| v.get("content"))?;
+    let raw = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    let cleaned = clean_proma_title(&raw);
+    if cleaned.is_empty() { None } else { Some(cleaned) }
 }
 
 /// 解析单行 JSON 为用量记录。非 assistant 用量行 / 非 JSON 行返回 None。
@@ -193,7 +253,7 @@ fn parse_agent_message(v: &Value, fallback_seq: usize) -> Option<PromaUsage> {
 fn scan_proma_file(
     app_db: &AppDbService,
     file_path: &Path,
-    ws_names: &HashMap<String, String>,
+    index: &HashMap<String, PromaSessionMeta>,
 ) -> Result<(u32, u32), String> {
     let file_path_str = file_path.to_string_lossy().to_string();
     let metadata = std::fs::metadata(file_path)
@@ -205,8 +265,9 @@ fn scan_proma_file(
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string();
-    // 该文件对应会话的项目名(索引未收录则为空)
-    let project_name = ws_names.get(&session_id).cloned().unwrap_or_default();
+    let index_meta = index.get(&session_id);
+    let project_name = index_meta.map(|m| m.workspace_name.clone()).unwrap_or_default();
+    let mut title = index_meta.map(|m| m.title.clone()).unwrap_or_default();
 
     let (last_modified, last_offset) = app_db
         .get_session_log_sync_state(PROMA_SOURCE, &file_path_str)
@@ -230,6 +291,11 @@ fn scan_proma_file(
 
     for line in text.lines() {
         line_offset += 1;
+        if title.is_empty() {
+            if let Some(t) = extract_proma_user_title(line) {
+                title = t;
+            }
+        }
         if line_offset <= last_offset {
             continue;
         }
@@ -260,9 +326,18 @@ fn scan_proma_file(
         }
     }
 
-    // 项目归属入库(索引有该会话且解析出项目名时)
-    if !project_name.is_empty() && !session_id.is_empty() {
-        let _ = AppDbService::save_session_project_on_conn(&tx, &session_id, &project_name, PROMA_SOURCE);
+    // 工作区归属与标题入库（Proma 为逻辑 workspace，非本地路径）
+    if (!project_name.is_empty() || !title.is_empty()) && !session_id.is_empty() {
+        let _ = AppDbService::upsert_session_meta_on_conn(
+            &tx,
+            &session_id,
+            PROMA_SOURCE,
+            "proma",
+            &project_name,
+            "workspace",
+            &title,
+            true,
+        );
     }
 
     AppDbService::update_session_log_sync_on_conn(
@@ -314,13 +389,13 @@ pub fn scan_proma_in(app_db: &AppDbService, proma_root: &Path) -> Result<DshScan
             total_records: total,
         });
     }
-    let ws_names = load_workspace_names(proma_root);
+    let index = load_session_index(proma_root);
     let files = walk_proma_session_files(proma_root);
     let mut imported = 0u32;
     let mut skipped = 0u32;
     let mut errors = 0u32;
     for f in &files {
-        match scan_proma_file(app_db, f, &ws_names) {
+        match scan_proma_file(app_db, f, &index) {
             Ok((imp, skp)) => {
                 imported += imp;
                 skipped += skp;
@@ -331,6 +406,27 @@ pub fn scan_proma_in(app_db: &AppDbService, proma_root: &Path) -> Result<DshScan
             }
         }
     }
+
+    // 将索引中的 workspace 与 title 同步写回 sessions（即使旧文件 mtime 未变，也可即时补齐存量标题与重命名）
+    if !index.is_empty() {
+        let conn = app_db.conn();
+        if let Ok(tx) = conn.unchecked_transaction() {
+            for (sid, meta) in &index {
+                let _ = AppDbService::upsert_session_meta_on_conn(
+                    &tx,
+                    sid,
+                    PROMA_SOURCE,
+                    "proma",
+                    &meta.workspace_name,
+                    "workspace",
+                    &meta.title,
+                    true,
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
     let total = app_db.get_session_log_count(PROMA_SOURCE).unwrap_or(0);
     Ok(DshScanResult {
         files_scanned: files.len() as u32,
@@ -429,5 +525,47 @@ mod tests {
     fn test_parse_invalid_json_returns_none() {
         assert!(parse_proma_line("not json", 0).is_none());
         assert!(parse_proma_line("", 0).is_none());
+    }
+
+    #[test]
+    fn test_proma_scanner_writes_workspace_kind_and_index_title() {
+        let db = AppDbService::new_in_memory().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let sessions_dir = temp.path().join("agent-sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        std::fs::write(
+            temp.path().join("agent-workspaces.json"),
+            r#"{"workspaces":[{"id":"ws-1","name":"产品研发工作区"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("agent-sessions.json"),
+            r#"{"sessions":[{"id":"p-sess-1","workspaceId":"ws-1","title":"首页交互改版"}]}"#,
+        )
+        .unwrap();
+
+        let asst_line = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_p1",
+                "model": "claude-sonnet-4",
+                "usage": { "input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 }
+            },
+            "_createdAt": 1786625853684u64
+        })
+        .to_string();
+        std::fs::write(sessions_dir.join("p-sess-1.jsonl"), format!("{}\n", asst_line)).unwrap();
+
+        let res = scan_proma_in(&db, temp.path()).unwrap();
+        assert_eq!(res.imported, 1);
+
+        let metas = db.get_session_metas(&["p-sess-1".into()]).unwrap();
+        let m = metas.get("p-sess-1").expect("应写入 Proma 会话元数据");
+        assert_eq!(m.db_type, "Proma");
+        assert_eq!(m.client_type, "proma");
+        assert_eq!(m.project_dir, "产品研发工作区");
+        assert_eq!(m.project_kind, "workspace");
+        assert_eq!(m.title, "首页交互改版");
     }
 }

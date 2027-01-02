@@ -486,6 +486,7 @@ pub fn parse_cursor_csv_file(path: &Path, user_id: &str) -> Result<Vec<RawRecord
             // CSV 行是按日聚合用量，无稳定单请求键，request_id 留空走弱键去重
             request_id: String::new(),
             db_type: "Cursor".to_string(),
+            client_hint: String::new(),
             created_at,
             input_tokens: input_without_cache_write.max(0),
             output_tokens: output_tokens.max(0),
