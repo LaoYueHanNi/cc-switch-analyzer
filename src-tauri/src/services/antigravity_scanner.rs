@@ -11,7 +11,7 @@
 //! 因此扫描流程为「文件系统枚举会话 id → RPC 取用量 → 写入 session_request_logs」。
 //! 落库后与 ZCode / DSH / MiniMax 完全同构:同一张表、同一套增量游标、只追加不
 //! 随源删除,查询侧(antigravity_db)读的就是本地库,IDE 关掉后历史用量照常可看。
-//! IDE 未运行时取不到**新**数据,这一点由 `probe_endpoint` 的错误信息告知前端。
+//! IDE 未运行时取不到**新**数据,这一点由 `probe_endpoints` 的错误信息告知前端。
 //!
 //! 去重与增量(对齐 zcode_scanner,`session_log_sync` 以会话目录为 key):
 //! - `request_id` = `Antigravity:<responseId>`,主键天然去重(重复扫描不会双计)
@@ -538,17 +538,28 @@ fn detect_process_candidates() -> Vec<EndpointCandidate> {
     out
 }
 
-static CACHED_ENDPOINT: Mutex<Option<(u32, LsEndpoint)>> = Mutex::new(None);
+static CACHED_ENDPOINTS: Mutex<Option<Vec<(u32, LsEndpoint)>>> = Mutex::new(None);
 
-fn try_probe_candidates(
+/// 按候选列表探活并收集所有可用端点。
+///
+/// 同一个 PID 一旦某个 scheme/port 探活成功就不再继续探测其其余端口/HTTPS,
+/// 但会继续探测其他 PID,以支持 Antigravity 桌面端与 Gemini 内置 agy 等
+/// 多个实例同时运行的场景。已缓存且仍匹配当前候选的端点直接复用,免去重复 Heartbeat。
+fn collect_live_endpoints(
     agent: &ureq::Agent,
     candidates: &[EndpointCandidate],
-    seen: &mut std::collections::HashSet<(&'static str, u16, String)>,
+    cached: &[(u32, LsEndpoint)],
+    seen_endpoints: &mut std::collections::HashSet<(&'static str, u16, String)>,
+    seen_pids: &mut std::collections::HashSet<u32>,
     last_err: &mut String,
-) -> Option<(u32, LsEndpoint)> {
+) -> Vec<(u32, LsEndpoint)> {
     let heartbeat = serde_json::json!({ "uuid": "00000000-0000-0000-0000-000000000000" });
+    let mut live: Vec<(u32, LsEndpoint)> = Vec::new();
     for c in candidates {
-        if !seen.insert((c.scheme, c.port, c.csrf_token.clone())) {
+        if c.pid > 0 && seen_pids.contains(&c.pid) {
+            continue;
+        }
+        if !seen_endpoints.insert((c.scheme, c.port, c.csrf_token.clone())) {
             continue;
         }
         let endpoint = LsEndpoint {
@@ -556,6 +567,19 @@ fn try_probe_candidates(
             port: c.port,
             csrf_token: c.csrf_token.clone(),
         };
+        let is_cached = cached.iter().any(|(pid, ep)| {
+            *pid == c.pid
+                && ep.scheme == c.scheme
+                && ep.port == c.port
+                && ep.csrf_token == c.csrf_token
+        });
+        if is_cached {
+            if c.pid > 0 {
+                seen_pids.insert(c.pid);
+            }
+            live.push((c.pid, endpoint));
+            continue;
+        }
         match rpc_call(agent, &endpoint, "Heartbeat", &heartbeat) {
             Ok(_) => {
                 log::info!(
@@ -565,56 +589,51 @@ fn try_probe_candidates(
                     c.pid,
                     c.source
                 );
-                return Some((c.pid, endpoint));
+                if c.pid > 0 {
+                    seen_pids.insert(c.pid);
+                }
+                live.push((c.pid, endpoint));
             }
             Err(e) => *last_err = e,
         }
     }
-    None
+    live
 }
 
-/// 找到一个可用端点。
-///
-/// 两级发现策略:
-/// 1. 优先复用已缓存且 PID 仍存活的端点，避免每轮重复枚举 `daemon/*.json`;
-/// 2. 缓存未命中时读取 `~/.gemini/antigravity*/daemon/*.json`(Antigravity 2.34+ 不再在命令行
-///    暴露 `--csrf_token`,且直接给出了 `httpPort`/`httpsPort` 与 `csrfToken`,免去进程枚举开销);
-/// 3. 未命中时回退到旧版进程命令行 `--csrf_token` + 监听端口枚举。
-///
-/// 对每个候选优先试明文 HTTP——无需放宽证书校验,最省事;都不通再试 HTTPS。
-/// 用 `Heartbeat` 作探活(payload 最小)。
-pub fn probe_endpoint() -> Result<LsEndpoint, String> {
-    let agent = build_agent(PROBE_TIMEOUT);
-    let heartbeat = serde_json::json!({ "uuid": "00000000-0000-0000-0000-000000000000" });
-
-    let cached = CACHED_ENDPOINT.lock().ok().and_then(|g| g.clone());
-    if let Some((pid, ep)) = cached {
-        if (pid == 0 || is_pid_alive(pid)) && rpc_call(&agent, &ep, "Heartbeat", &heartbeat).is_ok()
-        {
-            return Ok(ep);
-        }
-        if let Ok(mut g) = CACHED_ENDPOINT.lock() {
-            *g = None;
-        }
-    }
-
-    let mut seen = std::collections::HashSet::new();
+/// 从给定候选集合中筛选出当前全部可用的端点(先复用缓存,再探测新增实例)。
+fn resolve_endpoints_with_fallback(
+    agent: &ureq::Agent,
+    daemon_candidates: &[EndpointCandidate],
+    cached: &[(u32, LsEndpoint)],
+    detect_cmdline: impl FnOnce() -> Vec<EndpointCandidate>,
+) -> Result<Vec<(u32, LsEndpoint)>, String> {
+    let mut seen_endpoints = std::collections::HashSet::new();
+    let mut seen_pids = std::collections::HashSet::new();
     let mut last_err = String::new();
 
-    let daemon_candidates = detect_daemon_candidates();
-    if let Some((pid, ep)) = try_probe_candidates(&agent, &daemon_candidates, &mut seen, &mut last_err) {
-        if let Ok(mut g) = CACHED_ENDPOINT.lock() {
-            *g = Some((pid, ep.clone()));
-        }
-        return Ok(ep);
+    let mut live = collect_live_endpoints(
+        agent,
+        daemon_candidates,
+        cached,
+        &mut seen_endpoints,
+        &mut seen_pids,
+        &mut last_err,
+    );
+    if !live.is_empty() {
+        return Ok(live);
     }
 
-    let process_candidates = detect_process_candidates();
-    if let Some((pid, ep)) = try_probe_candidates(&agent, &process_candidates, &mut seen, &mut last_err) {
-        if let Ok(mut g) = CACHED_ENDPOINT.lock() {
-            *g = Some((pid, ep.clone()));
-        }
-        return Ok(ep);
+    let process_candidates = detect_cmdline();
+    live = collect_live_endpoints(
+        agent,
+        &process_candidates,
+        cached,
+        &mut seen_endpoints,
+        &mut seen_pids,
+        &mut last_err,
+    );
+    if !live.is_empty() {
+        return Ok(live);
     }
 
     if daemon_candidates.is_empty() && process_candidates.is_empty() {
@@ -629,6 +648,43 @@ pub fn probe_endpoint() -> Result<LsEndpoint, String> {
         "Antigravity language server 已在运行但 RPC 不可达: {}",
         last_err
     ))
+}
+
+/// 找到当前全部可用端点(支持桌面端 Antigravity 与内置 agy 等多实例并行运行)。
+///
+/// 两级发现策略:
+/// 1. 读取 `~/.gemini/antigravity*/daemon/*.json`(零子进程开销),保留全部 PID 存活实例;
+///    已缓存且仍匹配当前候选的端点直接复用,仅对新增 PID 发 `Heartbeat` 探活;
+/// 2. 仅当 `daemon/*.json` 未找到任何可用端点时,回退到旧版进程命令行 `--csrf_token` + 监听端口枚举。
+///
+/// 每个实例优先试明文 HTTP——无需放宽证书校验,最省事;都不通再试 HTTPS。
+pub fn probe_endpoints() -> Result<Vec<LsEndpoint>, String> {
+    let agent = build_agent(PROBE_TIMEOUT);
+    let cached: Vec<(u32, LsEndpoint)> = CACHED_ENDPOINTS
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(pid, _)| *pid == 0 || is_pid_alive(*pid))
+        .collect();
+
+    let daemon_candidates = detect_daemon_candidates();
+    match resolve_endpoints_with_fallback(&agent, &daemon_candidates, &cached, detect_process_candidates) {
+        Ok(live) => {
+            let endpoints = live.iter().map(|(_, ep)| ep.clone()).collect();
+            if let Ok(mut g) = CACHED_ENDPOINTS.lock() {
+                *g = Some(live);
+            }
+            Ok(endpoints)
+        }
+        Err(e) => {
+            if let Ok(mut g) = CACHED_ENDPOINTS.lock() {
+                *g = None;
+            }
+            Err(e)
+        }
+    }
 }
 
 // ========== 会话候选发现 ==========
@@ -1275,14 +1331,18 @@ fn should_advance_cursor(
     now_epoch - mtime_nanos / 1_000_000_000 >= RESCAN_GRACE_SECS
 }
 
-/// 解析并入库单个会话的两次 RPC 响应(同时更新模型映射字典与压缩用量)。
-fn ingest_session_payloads(
-    app_db: &AppDbService,
-    candidate: &SessionCandidate,
+struct ParsedSessionPayload {
+    rows: Vec<UsageRow>,
+    session_map: HashMap<String, String>,
+    timestamps: HashMap<String, i64>,
+}
+
+/// 解析单个会话的两次 RPC 响应(主对话 + 轨迹/压缩步骤),不触碰数据库。
+fn parse_session_payloads(
+    cascade_id: &str,
     metadata: &Value,
     trajectory_result: Result<Value, String>,
-    persisted_map: &mut HashMap<String, String>,
-) -> Result<(u32, u32), String> {
+) -> Result<ParsedSessionPayload, String> {
     let chat_rows = parse_generator_metadata(metadata);
     let session_map = parse_generator_model_map(metadata);
 
@@ -1297,7 +1357,7 @@ fn ingest_session_payloads(
             }
             log::warn!(
                 "[ANTIGRAVITY] 会话 {} 轨迹获取失败,主对话时间戳回退到文件 mtime(本次不含压缩步骤): {}",
-                candidate.cascade_id,
+                cascade_id,
                 e
             );
             (HashMap::new(), Vec::new())
@@ -1311,6 +1371,26 @@ fn ingest_session_payloads(
             rows.push(row);
         }
     }
+
+    Ok(ParsedSessionPayload {
+        rows,
+        session_map,
+        timestamps,
+    })
+}
+
+/// 将已解析的会话用量写入应用库并按需推进游标。
+fn ingest_parsed_session(
+    app_db: &AppDbService,
+    candidate: &SessionCandidate,
+    parsed: ParsedSessionPayload,
+    persisted_map: &mut HashMap<String, String>,
+) -> Result<(u32, u32), String> {
+    let ParsedSessionPayload {
+        rows,
+        session_map,
+        timestamps,
+    } = parsed;
 
     let advance_cursor = should_advance_cursor(
         rows.len(),
@@ -1403,21 +1483,93 @@ fn ingest_session_payloads(
     Ok((imported, skipped))
 }
 
-/// 扫描一个会话:两次 RPC 取用量、模型映射与时间戳,写入 session_request_logs。
+/// 解析并入库单个会话的两次 RPC 响应(同时更新模型映射字典与压缩用量)。
+#[cfg(test)]
+fn ingest_session_payloads(
+    app_db: &AppDbService,
+    candidate: &SessionCandidate,
+    metadata: &Value,
+    trajectory_result: Result<Value, String>,
+    persisted_map: &mut HashMap<String, String>,
+) -> Result<(u32, u32), String> {
+    let parsed = parse_session_payloads(&candidate.cascade_id, metadata, trajectory_result)?;
+    ingest_parsed_session(app_db, candidate, parsed, persisted_map)
+}
+
+/// 在全部可用端点中依次查询单个会话,取最完整的一份结果。
+///
+/// 一旦某个端点的记录条数超过 `prev_row_count`(说明已拿到本轮新增用量)立即短路返回;
+/// 若当前端点报错或返回空/未增长的结果,则继续尝试下一个端点,以覆盖桌面端 Antigravity
+/// 与 Gemini 内置 agy 并行运行时彼此看不到对方会话或滞后更新的情况。
+fn fetch_best_session_payload(
+    cascade_id: &str,
+    prev_row_count: i64,
+    endpoint_count: usize,
+    mut fetch_at: impl FnMut(usize) -> Result<(Value, Result<Value, String>), String>,
+) -> Result<ParsedSessionPayload, String> {
+    let mut best: Option<ParsedSessionPayload> = None;
+    let mut last_err: Option<String> = None;
+
+    for idx in 0..endpoint_count {
+        let (metadata, trajectory_result) = match fetch_at(idx) {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let parsed = match parse_session_payloads(cascade_id, &metadata, trajectory_result) {
+            Ok(p) => p,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let has_new_rows = parsed.rows.len() as i64 > prev_row_count;
+        let is_better = match &best {
+            None => true,
+            Some(prev) => {
+                parsed.rows.len() > prev.rows.len()
+                    || (parsed.rows.len() == prev.rows.len()
+                        && parsed.session_map.len() > prev.session_map.len())
+            }
+        };
+        if is_better {
+            best = Some(parsed);
+        }
+        if has_new_rows {
+            break;
+        }
+    }
+
+    best.ok_or_else(|| last_err.unwrap_or_else(|| "未发现可用的 Antigravity 端点".to_string()))
+}
+
+/// 扫描一个会话:在可用端点上取最完整的用量、模型映射与时间戳,写入 session_request_logs。
 ///
 /// 返回 (导入条数, 跳过条数)。时间戳缺失的记录回退到会话 mtime——宁可日期
 /// 略有偏差也不丢记录,否则该轮用量会永久缺失。
 fn scan_one_session(
     app_db: &AppDbService,
     agent: &ureq::Agent,
-    endpoint: &LsEndpoint,
+    endpoints: &[LsEndpoint],
     candidate: &SessionCandidate,
     persisted_map: &mut HashMap<String, String>,
 ) -> Result<(u32, u32), String> {
     let body = serde_json::json!({ "cascadeId": candidate.cascade_id });
-    let metadata = rpc_call(agent, endpoint, "GetCascadeTrajectoryGeneratorMetadata", &body)?;
-    let trajectory_result = rpc_call(agent, endpoint, "GetCascadeTrajectory", &body);
-    ingest_session_payloads(app_db, candidate, &metadata, trajectory_result, persisted_map)
+    let parsed = fetch_best_session_payload(
+        &candidate.cascade_id,
+        candidate.prev_row_count,
+        endpoints.len(),
+        |idx| {
+            let endpoint = &endpoints[idx];
+            let metadata =
+                rpc_call(agent, endpoint, "GetCascadeTrajectoryGeneratorMetadata", &body)?;
+            let trajectory_result = rpc_call(agent, endpoint, "GetCascadeTrajectory", &body);
+            Ok((metadata, trajectory_result))
+        },
+    )?;
+    ingest_parsed_session(app_db, candidate, parsed, persisted_map)
 }
 
 fn empty_result(app_db: &AppDbService) -> DshScanResult {
@@ -1487,7 +1639,7 @@ fn scan_antigravity_inner(
     // 旧会话先扫、新会话后扫,保证跨时期变更的占位符映射以最新会话为准
     pending.sort_by(|a, b| a.mtime_nanos.cmp(&b.mtime_nanos).then_with(|| a.cascade_id.cmp(&b.cascade_id)));
 
-    let endpoint = probe_endpoint()?;
+    let endpoints = probe_endpoints()?;
     let agent = build_agent(RPC_TIMEOUT);
     let mut persisted_map = app_db.load_antigravity_model_map()?;
     let mut files_scanned = 0u32;
@@ -1497,7 +1649,7 @@ fn scan_antigravity_inner(
 
     for candidate in &pending {
         files_scanned += 1;
-        match scan_one_session(app_db, &agent, &endpoint, candidate, &mut persisted_map) {
+        match scan_one_session(app_db, &agent, &endpoints, candidate, &mut persisted_map) {
             Ok((added, dup)) => {
                 imported += added;
                 skipped += dup;
@@ -2295,17 +2447,108 @@ mod tests {
     }
 
     #[test]
+    fn fetch_best_session_payload_falls_back_on_error_and_empty_and_prefers_newer() {
+        let empty_meta = serde_json::json!({});
+        let empty_traj = serde_json::json!({ "trajectory": { "steps": [] } });
+        let make_meta = |ids: &[&str]| {
+            let entries: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "chatModel": {
+                            "model": "MODEL_PLACEHOLDER_M525",
+                            "responseModel": "gemini-4-hydrogen",
+                            "usage": {
+                                "responseId": id,
+                                "inputTokens": "100",
+                                "outputTokens": "20"
+                            }
+                        }
+                    })
+                })
+                .collect();
+            serde_json::json!({ "generatorMetadata": entries })
+        };
+
+        // 1) 首端报错 -> 回退次端成功
+        let mut called = Vec::new();
+        let res = fetch_best_session_payload("sess-1", 0, 2, |idx| {
+            called.push(idx);
+            if idx == 0 {
+                Err("not found".to_string())
+            } else {
+                Ok((make_meta(&["r1"]), Ok(empty_traj.clone())))
+            }
+        })
+        .unwrap();
+        assert_eq!(called, vec![0, 1]);
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].response_id, "r1");
+
+        // 2) 首端返回空 -> 回退次端拿到新记录
+        let mut called = Vec::new();
+        let res = fetch_best_session_payload("sess-2", 0, 2, |idx| {
+            called.push(idx);
+            if idx == 0 {
+                Ok((empty_meta.clone(), Ok(empty_traj.clone())))
+            } else {
+                Ok((make_meta(&["r2"]), Ok(empty_traj.clone())))
+            }
+        })
+        .unwrap();
+        assert_eq!(called, vec![0, 1]);
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].response_id, "r2");
+
+        // 3) 首端已超过 prev_row_count -> 直接短路，不查次端
+        let mut called = Vec::new();
+        let res = fetch_best_session_payload("sess-3", 1, 2, |idx| {
+            called.push(idx);
+            Ok((make_meta(&["r1", "r2"]), Ok(empty_traj.clone())))
+        })
+        .unwrap();
+        assert_eq!(called, vec![0]);
+        assert_eq!(res.rows.len(), 2);
+
+        // 4) 首端停留在旧条数 -> 继续查次端，选条数更多的一份
+        let mut called = Vec::new();
+        let res = fetch_best_session_payload("sess-4", 1, 2, |idx| {
+            called.push(idx);
+            if idx == 0 {
+                Ok((make_meta(&["r1"]), Ok(empty_traj.clone())))
+            } else {
+                Ok((make_meta(&["r1", "r2"]), Ok(empty_traj.clone())))
+            }
+        })
+        .unwrap();
+        assert_eq!(called, vec![0, 1]);
+        assert_eq!(res.rows.len(), 2);
+
+        // 5) 全部端点报错 -> 返回最后一次错误
+        let err = fetch_best_session_payload("sess-5", 0, 2, |idx| {
+            Err(format!("err-{}", idx))
+        });
+        assert!(err.err().unwrap().contains("err-1"));
+    }
+
+    #[test]
     #[ignore = "需要本机正在运行 Antigravity 才能执行真机探活"]
     fn probe_and_scan_real_antigravity_in_memory() {
-        let ep = probe_endpoint().expect("本机运行中的 Antigravity 应可探活");
-        assert!(ep.port > 0);
-        assert!(!ep.csrf_token.is_empty());
+        let eps = probe_endpoints().expect("本机运行中的 Antigravity 应可探活");
+        assert!(!eps.is_empty());
+        assert!(eps.iter().all(|ep| ep.port > 0 && !ep.csrf_token.is_empty()));
 
         let db = crate::services::app_db::AppDbService::new_in_memory().unwrap();
         let result = scan_antigravity(&db).expect("真机扫描应成功");
         eprintln!(
-            "real probe ok: {}://127.0.0.1:{}, scanned={}, imported={}, errors={}",
-            ep.scheme, ep.port, result.files_scanned, result.imported, result.errors
+            "real probe ok: count={}, endpoints={:?}, scanned={}, imported={}, errors={}",
+            eps.len(),
+            eps.iter()
+                .map(|ep| format!("{}://127.0.0.1:{}", ep.scheme, ep.port))
+                .collect::<Vec<_>>(),
+            result.files_scanned,
+            result.imported,
+            result.errors
         );
         assert!(result.files_scanned > 0);
         assert!(result.imported > 0);

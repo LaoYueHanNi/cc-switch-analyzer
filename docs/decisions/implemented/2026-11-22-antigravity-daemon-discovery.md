@@ -8,10 +8,12 @@ Antigravity 2.34.0 起 `language_server` 进程不再在命令行参数中传递
 
 ## Decision
 
-在 `antigravity_scanner::probe_endpoint` 中采用两级发现策略：
+在 `antigravity_scanner::probe_endpoints` 中采用两级多端点发现策略：
 
-1. **优先读取 `daemon/*.json`**：遍历 `~/.gemini/{antigravity,antigravity-ide,antigravity-backup}/daemon/*.json`，解析 `pid`、`httpPort`、`httpsPort` 与 `csrfToken`；用平台原生 PID 存活检查（Windows `OpenProcess` + `GetExitCodeProcess`，Unix `kill(pid, 0)`）过滤历史退出实例残留的旧文件，按文件修改时间降序排列，每个存活实例先试 `httpPort`（明文 HTTP）再试 `httpsPort`（HTTPS），用 `Heartbeat` 探活。
-2. **回退旧版命令行发现**：仅当 `daemon/*.json` 未找到可用端点时，回退至原有的进程命令行 `--csrf_token` 与监听端口枚举路径，对已探测过的 `(scheme, port, csrf_token)` 去重。
+1. **优先读取 `daemon/*.json`**：遍历 `~/.gemini/{antigravity,antigravity-ide,antigravity-backup}/daemon/*.json`，解析 `pid`、`httpPort`、`httpsPort` 与 `csrfToken`；用平台原生 PID 存活检查（Windows `OpenProcess` + `GetExitCodeProcess`，Unix `kill(pid, 0)`）过滤历史退出实例残留的旧文件，按文件修改时间降序排列，每个存活实例先试 `httpPort`（明文 HTTP）再试 `httpsPort`（HTTPS），用 `Heartbeat` 探活。同一 PID 仅保留首个可用端点，同时收集所有存活实例（覆盖桌面端 Antigravity 与 Gemini.app 内置 `agy` 等多端并行运行场景），已缓存且仍匹配当前候选的端点免去重复 `Heartbeat`。
+2. **回退旧版命令行发现**：仅当 `daemon/*.json` 未找到任何可用端点时，回退至原有的进程命令行 `--csrf_token` 与监听端口枚举路径，对已探测过的 `(scheme, port, csrf_token)` 去重。
+
+扫描单个会话时，`fetch_best_session_payload` 按端点顺序查询 `GetCascadeTrajectoryGeneratorMetadata` 与 `GetCascadeTrajectory`：若某端点的用量条数已超过 `prev_row_count` 则立即短路返回；若报错、返回空或未增长则继续尝试下一个存活端点，并选取记录最完整的一份合并入库（不区分账号，仍以 `Antigravity:<responseId>` 去重）。
 
 实测确认 Antigravity 2.34.0 的 `Heartbeat`、`GetCascadeTrajectoryGeneratorMetadata` 与 `GetCascadeTrajectory` 响应结构与既有解析完全兼容，保留 RPC 作为唯一数据来源，延续 [退避策略](2026-10-25-antigravity-unreachable-backoff.md) 的错误前缀约定。
 
